@@ -140,7 +140,20 @@ test('설정 기본값', () => {
   const cfg = readCfg({})
   expect(cfg.autoCompactTarget).toBe(400_000)
   expect(cfg.longSessionTokens).toBe(300_000)
-  expect(cfg.banned).toEqual([])
+  expect(cfg.banned).toEqual(['higgsfield', 'google', 'gmail'])
+  expect(cfg.allowed).toEqual([])
+  expect(readCfg({ bannedMcp: '' }).banned).toEqual([])
   expect(cfg.mcpBlock).toBe(false)
   expect(readCfg({ mcpAction: 'block', bannedMcp: ' Gmail , ' }).banned).toEqual(['gmail'])
+})
+
+test('금지 MCP: 팀 기본값은 Higgsfield · Google 커넥터, 허용 목록이 앞선다', () => {
+  const cfg = readCfg({})
+  for (const server of ['claude.ai Higgsfield', 'claude.ai Google Drive', 'claude.ai Google Calendar', 'claude.ai Gmail']) {
+    expect(isBanned(server, cfg.banned, cfg.allowed)).toBe(true)
+  }
+  expect(isBanned('claude.ai Notion', cfg.banned, cfg.allowed)).toBe(false)
+  const designer = readCfg({ allowMcp: 'higgsfield' })
+  expect(isBanned('claude.ai Higgsfield', designer.banned, designer.allowed)).toBe(false)
+  expect(isBanned('claude.ai Gmail', designer.banned, designer.allowed)).toBe(true)
 })

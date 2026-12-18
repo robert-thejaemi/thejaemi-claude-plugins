@@ -24,6 +24,7 @@ const IDLE_REBLOCK_MS = 10 * 60_000 // 한 번 멈춘 뒤 다시 막지 않는 �
 
 export type Cfg = {
   banned: string[]
+  allowed: string[]
   mcpBlock: boolean
   autoCompactTarget: number
   longSessionTokens: number
@@ -48,14 +49,18 @@ function bool(o: PluginOptions, k: string, d: boolean): boolean {
   const v = o[k]
   return typeof v === 'boolean' ? v : d
 }
-function text(o: PluginOptions, k: string): string {
+function text(o: PluginOptions, k: string, d = ''): string {
   const v = o[k]
-  return typeof v === 'string' ? v : Array.isArray(v) ? v.join(',') : ''
+  return typeof v === 'string' ? v : Array.isArray(v) ? v.join(',') : d
 }
+
+/** 팀 기본 금지 MCP(plugin.json 기본값과 같게): Higgsfield, Google 커넥터(Drive · Calendar), Gmail. */
+export const DEFAULT_BANNED_MCP = 'higgsfield, google, gmail'
 
 export function readCfg(o: PluginOptions): Cfg {
   return {
-    banned: splitList(text(o, 'bannedMcp')).map(norm).filter(s => s.length > 0),
+    banned: splitList(text(o, 'bannedMcp', DEFAULT_BANNED_MCP)).map(norm).filter(s => s.length > 0),
+    allowed: splitList(text(o, 'allowMcp')).map(norm).filter(s => s.length > 0),
     mcpBlock: text(o, 'mcpAction') === 'block',
     autoCompactTarget: num(o, 'autoCompactTarget', 400_000),
     longSessionTokens: num(o, 'longSessionTokens', 300_000),
@@ -151,8 +156,10 @@ export function norm(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]/g, '')
 }
 
-export function isBanned(server: string, banned: readonly string[]): boolean {
+/** 이름 일부가 금지 목록에 맞고 허용 목록에는 맞지 않을 때. 허용이 이긴다. */
+export function isBanned(server: string, banned: readonly string[], allowed: readonly string[] = []): boolean {
   const n = norm(server)
+  if (allowed.some(a => a.length > 0 && n.includes(a))) return false
   return banned.some(b => b.length > 0 && n.includes(b))
 }
 
@@ -521,12 +528,12 @@ async function firstTurnChecks($: $, stats: ProjectStats): Promise<void> {
       const servers = new Map<string, number>()
       for (const t of bd.mcpTools) servers.set(t.serverName, (servers.get(t.serverName) ?? 0) + t.tokens)
       for (const s of S.seenServers) if (!servers.has(s)) servers.set(s, 0)
-      const hits = [...servers].filter(([s]) => isBanned(s, cfg.banned) && !S.blockedServers.has(s))
+      const hits = [...servers].filter(([s]) => isBanned(s, cfg.banned, cfg.allowed) && !S.blockedServers.has(s))
       if (hits.length > 0) {
         say($, 'mcp', [
           `⚠ 금지 MCP가 켜져 있습니다: ${hits.map(([s, t]) => (t > 0 ? `${s}(${fmt(t)})` : s)).join(', ')}.`,
           '왜: 켜진 MCP의 도구 설명은, 필요할 때 읽는 방식이어도 이름 목록이 요청마다 실립니다.',
-          '할 일: /mcp 에서 끄세요. 설정의 금지 MCP 처리를 block 으로 바꾸면 다음 세션부터 연결을 막습니다.',
+          '할 일: /mcp 에서 끄세요. 설정의 금지 MCP 처리를 block 으로 바꾸면 다음 세션부터 연결을 막습니다. 일에 꼭 쓰는 MCP면(예: 디자이너의 Higgsfield) 설정의 허용 MCP에 이름을 넣으세요.',
         ])
       }
     }
@@ -675,7 +682,7 @@ export const register: Register = (on, options) => {
   // 금지 MCP: 막기를 고른 경우 연결 전에 막는다
   on('mcp.connect', async ($, e, next) => {
     S.seenServers.add(e.server)
-    if (cfg.mcpBlock && isBanned(e.server, cfg.banned)) {
+    if (cfg.mcpBlock && isBanned(e.server, cfg.banned, cfg.allowed)) {
       S.blockedServers.add(e.server)
       $.ui.log(`token-guard: 금지 MCP라 연결하지 않았습니다 (${e.server}). 풀려면 설정의 금지 MCP 처리를 warn 으로 바꾸세요.`)
       return { value: { isConnected: false as const, reason: 'policy' as const, message: `token-guard: 금지 MCP (${e.server})` } }

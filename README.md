@@ -17,6 +17,7 @@
 1. `Add marketplace?` 에 `y` 를 누른다.
 2. 설치 범위는 맨 위의 사용자(user)를 고른다. 모든 프로젝트와 폴더에 함께 걸린다.
 3. `Installed token-guard` 가 뜨면 그 세션부터 바로 동작한다.
+4. Higgsfield 를 쓰는 디자이너는 설정(`/plugin` → token-guard → 설정)의 허용 MCP에 `higgsfield` 를 넣는다. 팀 금지 목록에 들어 있다.
 
 셸에서 설치할 때:
 
