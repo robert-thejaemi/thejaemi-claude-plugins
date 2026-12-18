@@ -312,3 +312,36 @@ test('지난 세션 대부분이 읽은 문서를 새 세션에서 또 읽으면
   expect(last.docSess.length).toBe(4)
   expect(last.docSess[3]!.files).toEqual(['/p/handoff.md'])
 })
+
+function mockWindow(on: Parameters<TestBody>[1], raw: number): void {
+  on('turn.complete', () => ({ text: '' }))
+  on('ui.log', () => ({ value: undefined }))
+  on('ui.status', () => ({ value: undefined }))
+  on('clock.now', () => ({ value: 1_000 }))
+  on('store.get', () => ({ value: undefined }))
+  on('store.set', () => ({ value: undefined }))
+  on('session.root', () => ({ value: '/p' }))
+  on('session.usage', () => ({
+    value: {
+      startedAt: 0,
+      context: { window: 1_000_000, breakdown: { ...BREAKDOWN, rawMaxTokens: raw, autocompactSource: 'setting' } as never },
+      rateLimits: [],
+    },
+  }))
+}
+
+test('자동 압축 창이 기준(400k)보다 작으면 알리지 않는다', async ($, on) => {
+  mockWindow(on, 350_000)
+  await $.turn.complete(END)
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /자동 압축/ })).toBe(undefined)
+  await ui.unmount()
+})
+
+test('자동 압축 창이 기준(400k)보다 크면 알린다', async ($, on) => {
+  mockWindow(on, 1_000_000)
+  await $.turn.complete(END)
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /자동 압축 기준이/ }))?.text).toContain('/autocompact 400k')
+  await ui.unmount()
+})

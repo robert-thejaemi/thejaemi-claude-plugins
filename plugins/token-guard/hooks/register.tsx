@@ -683,7 +683,7 @@ async function onTurnComplete($: $, e: TurnEnd): Promise<void> {
 
 type SessionUsage = Awaited<ReturnType<$['session']['usage']>>
 
-/** 자동 압축 기준: 모델 창이 기준보다 큰데 자동 압축 창이 기준과 다르거나 꺼져 있으면 알린다. 모두에게 보인다. */
+/** 자동 압축 기준: 모델 창이 기준보다 큰데 자동 압축 창이 기준보다 크거나 꺼져 있으면 알린다. 모두에게 보인다. */
 async function checkAutoCompact($: $, usage: SessionUsage): Promise<void> {
   const window = usage.context.window
   const bd = usage.context.breakdown
@@ -705,14 +705,15 @@ async function checkAutoCompact($: $, usage: SessionUsage): Promise<void> {
         `할 일: ${fix}`,
       ],
     })
-  } else if (bd.rawMaxTokens !== target) {
-    const why =
-      bd.rawMaxTokens > target
-        ? '왜: 창이 크면 압축 전까지 컨텍스트가 커져서, 호출 한 번이 그만큼 비싸집니다.'
-        : '왜: 창이 작으면 압축이 잦아 세부가 빠지고, 문서를 다시 읽느라 또 씁니다.'
+  } else if (bd.rawMaxTokens > target) {
+    // 기준보다 작은 창은 알리지 않는다(더 일찍 압축할 뿐)
     await say($, 'autocompact', {
-      simple: `⚠ 자동 압축 기준이 ${fmtKo(bd.rawMaxTokens)}입니다(팀 기준 ${fmtKo(target)}). ${fixSimple}`,
-      detail: [`⚠ 자동 압축 창이 ${fmt(bd.rawMaxTokens)}입니다 (기준 ${fmt(target)}, 정한 곳: ${bd.autocompactSource}).`, why, `할 일: ${fix}`],
+      simple: `⚠ 자동 압축 기준이 ${fmtKo(bd.rawMaxTokens)}로 팀 기준 ${fmtKo(target)}보다 큽니다. ${fixSimple}`,
+      detail: [
+        `⚠ 자동 압축 창이 ${fmt(bd.rawMaxTokens)}입니다 (기준 ${fmt(target)}, 정한 곳: ${bd.autocompactSource}).`,
+        '왜: 창이 크면 압축 전까지 컨텍스트가 커져서, 호출 한 번이 그만큼 비싸집니다.',
+        `할 일: ${fix}`,
+      ],
     })
   }
 }

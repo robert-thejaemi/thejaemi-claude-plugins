@@ -1,6 +1,6 @@
 {
   "name": "token-guard",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "author": { "name": "robert-thejaemi" },
   "repository": "https://github.com/robert-thejaemi/thejaemi-claude-plugins",
   "types": "./types/index.d.ts",
@@ -28,7 +28,7 @@
     "autoCompactTarget": {
       "type": "number",
       "title": "자동 압축 기준(토큰)",
-      "description": "모델 창이 이보다 큰데 자동 압축 창이 이 값과 다르면 경고한다.",
+      "description": "모델 창이 이보다 큰데 자동 압축 창이 이 값보다 크거나 꺼져 있으면 경고한다. 작은 것은 알리지 않는다.",
       "default": 400000
     },
     "longSessionTokens": {
