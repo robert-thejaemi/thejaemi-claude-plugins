@@ -325,6 +325,7 @@ async function onSessionStart($: $, e: StartInfo): Promise<void> {
   if (e.source === 'compact') return
   S = newSession()
   await update($, lineAtom, () => null)
+  $.ui.invalidate('ui.render')
   S.isFresh = e.source === 'startup' || e.source === 'clear'
   const away = e.seconds_since_last_response
   if ((e.source === 'resume' || e.source === 'fork') && away !== undefined) {
@@ -387,6 +388,7 @@ async function onTurnComplete($: $, e: TurnEnd): Promise<void> {
     if (sub.count > 0) parts.push(`서브에이전트 ${sub.count}개 ${fmt(sub.cost)}`)
     parts.push(`컨텍스트 ${fmt(S.lastCtx)}`)
     await update($, lineAtom, () => `token-guard · ${parts.join(' · ')}`)
+    $.ui.invalidate('ui.render') // 줄을 다시 그리게 한다
   }
 
   if (ratio !== undefined && ratio >= cfg.requestWarnRatio && total >= cfg.requestFloor) {
