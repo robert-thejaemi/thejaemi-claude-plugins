@@ -37,6 +37,7 @@ export type Cfg = {
   docCapChars: number
   docLineCapChars: number
   showStatus: boolean
+  rereadWarn: boolean
 }
 
 function num(o: PluginOptions, k: string, d: number): number {
@@ -68,6 +69,7 @@ export function readCfg(o: PluginOptions): Cfg {
     docCapChars: num(o, 'docCapChars', 5_000),
     docLineCapChars: num(o, 'docLineCapChars', 300),
     showStatus: bool(o, 'showStatus', true),
+    rereadWarn: bool(o, 'rereadWarn', true),
   }
 }
 
@@ -78,17 +80,57 @@ export function contextOf(u: ModelUsage): number {
   return u.input_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens
 }
 
-/** 새 입력으로 환산한 비용. 캐시 쓰기의 수명을 모르면 5분으로 본다. */
-export function weighted(u: TurnUsage): number {
+/** 환산 비용의 세 몫: 다시 보낸 앞부분(캐시 읽기) · 새로 넣은 것(입력 · 캐시 쓰기) · 출력. */
+export type CostParts = { resent: number; added: number; output: number }
+
+/** 캐시 쓰기의 수명을 모르면 5분으로 본다. */
+export function splitCost(u: TurnUsage): CostParts {
   const write1h = u.ephemeral_1h_input_tokens ?? 0
   const write5m = Math.max(0, u.cache_creation_input_tokens - write1h)
-  return (
-    u.input_tokens * WEIGHTS.input +
-    write5m * WEIGHTS.write5m +
-    write1h * WEIGHTS.write1h +
-    u.cache_read_input_tokens * WEIGHTS.read +
-    u.output_tokens * WEIGHTS.output
-  )
+  return {
+    resent: u.cache_read_input_tokens * WEIGHTS.read,
+    added: u.input_tokens * WEIGHTS.input + write5m * WEIGHTS.write5m + write1h * WEIGHTS.write1h,
+    output: u.output_tokens * WEIGHTS.output,
+  }
+}
+
+/** 새 입력으로 환산한 비용. */
+export function weighted(u: TurnUsage): number {
+  const p = splitCost(u)
+  return p.resent + p.added + p.output
+}
+
+/** 컨텍스트에서 고정 부분(시스템 · 도구 · MCP · 메모리 · 스킬)이 차지하는 몫. 나머지는 대화. */
+export function fixedShare(cats: readonly { id?: string; kind: string; tokens: number }[]): number | undefined {
+  let fixed = 0
+  let talk = 0
+  for (const c of cats) {
+    if (c.kind !== 'used') continue
+    if (c.id === 'messages') talk += c.tokens
+    else fixed += c.tokens
+  }
+  return fixed + talk > 0 ? fixed / (fixed + talk) : undefined
+}
+
+/** 입력창 위 둘째 줄: 이번 요청(메인)의 비용이 어디서 나왔는지. */
+export function splitLine(p: CostParts, share: number | undefined, reread: { count: number; chars: number }): string {
+  const resent =
+    share === undefined
+      ? `다시 보냄 ${fmt(p.resent)}`
+      : `다시 보냄 ${fmt(p.resent)}(대화 ${fmt(p.resent * (1 - share))} · 고정 ${fmt(p.resent * share)})`
+  const parts = [resent, `새로 넣음 ${fmt(p.added)}`, `출력 ${fmt(p.output)}`]
+  if (reread.count > 0) parts.push(`다시 읽기 ${reread.count}번 ${fmt(reread.chars)}자`)
+  return `  └ ${parts.join(' · ')}`
+}
+
+/** 같은 내용인지 견줄 짧은 지문(FNV-1a 32비트 + 길이). */
+export function fingerprint(s: string): string {
+  let h = 0x811c9dc5
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i)
+    h = Math.imul(h, 0x01000193) >>> 0
+  }
+  return `${s.length}:${h.toString(16)}`
 }
 
 export function median(xs: readonly number[]): number | undefined {
@@ -214,6 +256,8 @@ type Session = {
   blockedServers: Set<string>
   cur: { steps: number; ctxSum: number }
   sub: { cost: number; count: number }
+  reads: Map<string, string> // 읽은 자리(에이전트 · 경로 · 범위) → 내용 지문. 압축하면 비운다
+  reread: { count: number; chars: number; files: string[] } // 이번 요청의 다시 읽기
 }
 
 function newSession(): Session {
@@ -235,6 +279,8 @@ function newSession(): Session {
     blockedServers: new Set(),
     cur: { steps: 0, ctxSum: 0 },
     sub: { cost: 0, count: 0 },
+    reads: new Map(),
+    reread: { count: 0, chars: 0, files: [] },
   }
 }
 
@@ -373,6 +419,12 @@ async function onTurnComplete($: $, e: TurnEnd): Promise<void> {
   const stats = await loadStats($)
   const sub = S.sub
   S.sub = { cost: 0, count: 0 }
+  const reread = S.reread
+  S.reread = { count: 0, chars: 0, files: [] }
+  const parts3 = splitCost(e.usage)
+  const bd = (await $.session.usage({ breakdown: 'summary' })).context.breakdown
+  const share = bd ? fixedShare(bd.categories) : undefined
+  const split = splitLine(parts3, share, reread)
   const total = weighted(e.usage) + sub.cost
   const steps = Math.max(S.cur.steps, 1)
   const avgCtx = S.cur.ctxSum / steps
@@ -387,7 +439,7 @@ async function onTurnComplete($: $, e: TurnEnd): Promise<void> {
     const parts = [head, `호출 ${S.cur.steps}번 × 평균 ${fmt(avgCtx)}`]
     if (sub.count > 0) parts.push(`서브에이전트 ${sub.count}개 ${fmt(sub.cost)}`)
     parts.push(`컨텍스트 ${fmt(S.lastCtx)}`)
-    await update($, lineAtom, () => `token-guard · ${parts.join(' · ')}`)
+    await update($, lineAtom, () => `token-guard · ${parts.join(' · ')}\n${split}`)
     $.ui.invalidate('ui.render') // 줄을 다시 그리게 한다
   }
 
@@ -395,8 +447,16 @@ async function onTurnComplete($: $, e: TurnEnd): Promise<void> {
     const subText = sub.count > 0 ? `, 서브에이전트 ${sub.count}개가 ${fmt(sub.cost)}` : ''
     say($, 'spike', [
       `⚠ 이번 요청이 이 프로젝트 보통의 ${ratio.toFixed(1)}배입니다 (${fmt(total)}, 보통 ${fmt(med!)}).`,
-      `왜: 요청 하나의 비용은 대략 '호출 수 × 컨텍스트 크기'입니다. 이번은 호출 ${S.cur.steps}번 × 평균 ${fmt(avgCtx)}${subText}.`,
+      `왜: 요청 하나의 비용은 대략 '호출 수 × 컨텍스트 크기'입니다. 이번은 호출 ${S.cur.steps}번 × 평균 ${fmt(avgCtx)}${subText}. 나눠 보면 ${split.replace(/^\s*└ /, '')}.`,
       `할 일: ${adviceFor(S.cur.steps, avgCtx, total > 0 ? sub.cost / total : 0)}`,
+    ])
+  }
+
+  if (cfg.rereadWarn && reread.count > 0) {
+    say($, 'reread', [
+      `⚠ 바뀌지 않은 파일을 다시 읽었습니다: ${reread.files.join(', ')} (${reread.count}번, ${fmt(reread.chars)}자).`,
+      '왜: 앞에서 읽은 내용이 컨텍스트에 그대로 있는데 같은 내용이 한 번 더 실렸습니다. 이 요청의 남은 호출과 이후 모든 요청에 그만큼 더 보냅니다.',
+      "할 일: 앞에서 읽은 내용을 쓰라고 하거나, 규칙 문서에 '바뀌지 않은 파일은 다시 읽지 않는다'를 적어 두세요. 압축한 뒤 다시 읽는 것은 세지 않습니다.",
     ])
   }
   stats.reqs = [...stats.reqs, total].slice(-KEEP_REQUESTS)
@@ -564,6 +624,18 @@ function offerAgain($: $, said: string): void {
   $.clock.after(200, attempt)
 }
 
+/** 다시 읽기: 같은 에이전트가 같은 자리를 같은 내용으로 또 읽었으면 이번 요청에 센다. */
+function noteRead(key: string, path: string, content: string): void {
+  const fp = fingerprint(content)
+  if (S.reads.get(key) === fp) {
+    S.reread.count += 1
+    S.reread.chars += content.length
+    const name = slash(path).split('/').pop() ?? path
+    if (!S.reread.files.includes(name)) S.reread.files.push(name)
+  }
+  S.reads.set(key, fp)
+}
+
 /** 커밋 때 감시 문서 상한(경고만). */
 async function commitCheck($: $, command: string): Promise<void> {
   const parsed = parseCommit(command)
@@ -616,16 +688,29 @@ export const register: Register = (on, options) => {
     const line = await read($, lineAtom)
     if (!cfg.showStatus || e.props.hasSurvey || line === null) return next(e)
     const { Box, Text } = $.ui.resolve(e)
+    const [head, ...rest] = line.split('\n')
+    if (rest.length === 0) {
+      // 0.1.x 가 남긴 한 줄 값
+      return (
+        <Box>
+          <Text dimColor>{head}</Text>
+        </Box>
+      )
+    }
     return (
-      <Box>
-        <Text dimColor>{line}</Text>
+      <Box flexDirection="column">
+        <Text dimColor>{head}</Text>
+        <Text dimColor>{rest.join(' ')}</Text>
       </Box>
     )
   })
 
-  // 요청 하나의 시작: 호출 수와 컨텍스트 합을 새로 센다
+  // 요청 하나의 시작: 호출 수 · 컨텍스트 합 · 다시 읽기를 새로 센다
   on('turn.start', ($, e, next) => {
-    if (e.agentId === undefined) S.cur = { steps: 0, ctxSum: 0 }
+    if (e.agentId === undefined) {
+      S.cur = { steps: 0, ctxSum: 0 }
+      S.reread = { count: 0, chars: 0, files: [] }
+    }
     return next(e)
   })
 
@@ -648,6 +733,7 @@ export const register: Register = (on, options) => {
     if (e.agentId === undefined && result.messages !== undefined) {
       S.compactions += 1
       S.longWarnedAt = 0
+      S.reads.clear() // 압축 뒤 다시 읽는 것은 낭비가 아니다
     }
     return result
   }).catch(($, e, next) => next(e))
@@ -683,4 +769,23 @@ export const register: Register = (on, options) => {
     }
     return next(e)
   }).catch(($, e, next) => next(e))
+
+  // 다시 읽기: 읽은 뒤 내용 지문을 견준다. 읽기는 막지 않는다(경고는 요청이 끝날 때).
+  // .catch 로 next 를 다시 부르면 읽기가 두 번 돌므로, 실패는 안에서 알리고 결과를 그대로 넘긴다.
+  on('tool.call', { tool: 'Read' }, async ($, e, next) => {
+    const result = await next(e)
+    if (!cfg.rereadWarn || result.deny !== undefined || result.isError) return result
+    try {
+      const out = (result as { result?: unknown }).result as { type?: unknown; file?: { content?: unknown } } | undefined
+      const content = out?.type === 'text' ? out.file?.content : undefined
+      if (typeof content === 'string') {
+        const path = String(e.file_path)
+        const key = [e.agentId ?? '', slash(path), e.offset ?? '', e.limit ?? '', e.pages ?? ''].join('|')
+        noteRead(key, path, content)
+      }
+    } catch (err) {
+      logError($, 'reread', err)
+    }
+    return result
+  })
 }

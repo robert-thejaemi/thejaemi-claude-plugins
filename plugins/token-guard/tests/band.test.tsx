@@ -1,4 +1,5 @@
 import { expect, test } from 'claude-code/testing'
+import type { TestBody } from 'claude-code/testing'
 
 const USAGE = {
   input_tokens: 10,
@@ -52,8 +53,88 @@ test('요청이 끝나면 입력창 위에 환산값이 붙은 한 줄이 뜬다
     const row = await ui.find({ type: 'Text', text: /token-guard/ })
     expect(row?.text).toContain('(환산)')
     expect(row?.text).toContain('컨텍스트')
+    const split = await ui.find({ type: 'Text', text: /다시 보냄/ })
+    expect(split?.text).toContain('새로 넣음')
+    expect(split?.text).toContain('출력')
     await ui.unmount()
   }
+})
+
+const BREAKDOWN = {
+  rawMaxTokens: 200_000,
+  isAutoCompactEnabled: true,
+  autocompactSource: 'default',
+  memoryFiles: [],
+  mcpTools: [],
+  categories: [
+    { id: 'system_prompt', kind: 'used', tokens: 50_000 },
+    { id: 'messages', kind: 'used', tokens: 150_000 },
+  ],
+}
+
+function mockSession(on: Parameters<TestBody>[1], logs: string[]): void {
+  on('turn.complete', () => ({ text: '' }))
+  on('ui.log', (_, e) => {
+    logs.push(e.text)
+    return { value: undefined }
+  })
+  on('ui.status', () => ({ value: undefined }))
+  on('clock.now', () => ({ value: 1_000 }))
+  on('store.get', () => ({ value: undefined }))
+  on('store.set', () => ({ value: undefined }))
+  on('session.root', () => ({ value: '/p' }))
+  on('session.usage', () => ({
+    value: { startedAt: 0, context: { window: 200_000, breakdown: BREAKDOWN as never }, rateLimits: [] },
+  }))
+}
+
+const END = { answer: '', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer', usage: USAGE } as const
+
+test('둘째 줄은 다시 보낸 몫을 대화와 고정으로 나눈다', async ($, on) => {
+  const logs: string[] = []
+  mockSession(on, logs)
+  await $.turn.complete(END)
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const split = await ui.find({ type: 'Text', text: /다시 보냄/ })
+  // 캐시 읽기 200k × 0.1 = 20k, 고정 몫 50k / 200k
+  expect(split?.text).toContain('다시 보냄 20k(대화 15k · 고정 5k)')
+  await ui.unmount()
+})
+
+test('바뀌지 않은 파일을 같은 범위로 다시 읽으면 요청이 끝날 때 알린다', async ($, on) => {
+  const logs: string[] = []
+  mockSession(on, logs)
+  let content = '가나다'
+  on('tool.call', () => ({
+    result: { type: 'text', file: { filePath: '/p/a.md', content, numLines: 1, startLine: 1, totalLines: 1 } },
+  }))
+
+  await $.tool.call({ tool: 'Read', file_path: '/p/a.md' })
+  await $.tool.call({ tool: 'Read', file_path: '/p/a.md' })
+  await $.turn.complete(END)
+  expect(logs.filter(l => l.includes('다시 읽었습니다')).length).toBe(1)
+  expect(logs.find(l => l.includes('다시 읽었습니다'))).toContain('a.md (1번')
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /다시 보냄/ }))?.text).toContain('다시 읽기 1번')
+  await ui.unmount()
+})
+
+test('내용이 바뀌었거나 범위가 다르면 다시 읽기로 세지 않는다', async ($, on) => {
+  const logs: string[] = []
+  mockSession(on, logs)
+  let content = '가나다'
+  on('tool.call', () => ({
+    result: { type: 'text', file: { filePath: '/p/a.md', content, numLines: 1, startLine: 1, totalLines: 1 } },
+  }))
+
+  await $.tool.call({ tool: 'Read', file_path: '/p/a.md' })
+  content = '가나라'
+  await $.tool.call({ tool: 'Read', file_path: '/p/a.md' })
+  await $.tool.call({ tool: 'Read', file_path: '/p/a.md', offset: 10, limit: 5 })
+  await $.tool.call({ tool: 'Read', file_path: '/p/a.md', agentId: 'sub1' })
+  await $.turn.complete(END)
+  expect(logs.filter(l => l.includes('다시 읽었습니다'))).toEqual([])
 })
 
 test('줄이 비어 있을 때 먼저 그려진 자리도 요청이 끝나면 다시 그려진다', async ($, on) => {

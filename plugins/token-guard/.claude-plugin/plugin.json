@@ -1,10 +1,10 @@
 {
   "name": "token-guard",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "author": { "name": "robert-thejaemi" },
   "repository": "https://github.com/robert-thejaemi/thejaemi-claude-plugins",
   "types": "./types/index.d.ts",
-  "description": "토큰이 새는 곳을 재서 사용자에게만 알린다: 요청당 토큰, 긴 · 쉬었다 돌아온 · 오래된 세션, 시작 비용과 문서 크기, 자동 압축 기준, 금지 MCP",
+  "description": "토큰이 새는 곳을 재서 사용자에게만 알린다: 요청당 토큰과 그 나눔, 다시 읽기, 긴 · 쉬었다 돌아온 · 오래된 세션, 시작 비용과 문서 크기, 자동 압축 기준, 금지 MCP",
   "userConfig": {
     "bannedMcp": {
       "type": "string",
@@ -87,8 +87,14 @@
     },
     "showStatus": {
       "type": "boolean",
-      "title": "요청마다 상태 줄 표시",
-      "description": "입력창 위에 이번 요청의 토큰을 흐린 한 줄로 보여 준다.",
+      "title": "요청마다 입력창 위 줄 표시",
+      "description": "입력창 위에 이번 요청의 토큰과 그 나눔(다시 보냄 · 새로 넣음 · 출력)을 흐린 두 줄로 보여 준다.",
+      "default": true
+    },
+    "rereadWarn": {
+      "type": "boolean",
+      "title": "다시 읽기 경고",
+      "description": "바뀌지 않은 파일을 같은 범위로 다시 읽으면 요청이 끝날 때 알린다. 압축 뒤 다시 읽기는 세지 않는다.",
       "default": true
     }
   }

@@ -2,6 +2,8 @@ import { expect, test } from 'claude-code/testing'
 
 import {
   adviceFor,
+  fingerprint,
+  fixedShare,
   fmt,
   isBanned,
   measureDoc,
@@ -10,8 +12,51 @@ import {
   parseCommit,
   readCfg,
   samePath,
+  splitCost,
+  splitLine,
   weighted,
 } from '../hooks/register.tsx'
+
+test('비용 나누기: 세 몫의 합이 환산 비용과 같다', () => {
+  const u = {
+    input_tokens: 100,
+    output_tokens: 10,
+    cache_read_input_tokens: 1000,
+    cache_creation_input_tokens: 300,
+    ephemeral_1h_input_tokens: 200,
+    model: 'm',
+  }
+  const p = splitCost(u)
+  expect(p).toEqual({ resent: 100, added: 100 + 125 + 400, output: 50 })
+  expect(p.resent + p.added + p.output).toBe(weighted(u))
+})
+
+test('비용 나누기: 고정 몫은 쓰인 칸에서 대화를 뺀 것', () => {
+  expect(fixedShare([])).toBe(undefined)
+  expect(
+    fixedShare([
+      { id: 'system_prompt', kind: 'used', tokens: 30 },
+      { id: 'memory_files', kind: 'used', tokens: 20 },
+      { id: 'messages', kind: 'used', tokens: 150 },
+      { id: 'mcp_tools_deferred', kind: 'deferred', tokens: 999 },
+      { id: 'free_space', kind: 'free', tokens: 999 },
+    ]),
+  ).toBe(0.25)
+})
+
+test('비용 나누기 줄', () => {
+  const p = { resent: 20_000, added: 1_260, output: 500 }
+  expect(splitLine(p, 0.25, { count: 0, chars: 0 })).toBe('  └ 다시 보냄 20k(대화 15k · 고정 5k) · 새로 넣음 1.3k · 출력 500')
+  expect(splitLine(p, undefined, { count: 2, chars: 12_000 })).toBe(
+    '  └ 다시 보냄 20k · 새로 넣음 1.3k · 출력 500 · 다시 읽기 2번 12k자',
+  )
+})
+
+test('내용 지문: 같으면 같고, 한 글자만 달라도 다르다', () => {
+  expect(fingerprint('가나다')).toBe(fingerprint('가나다'))
+  expect(fingerprint('가나다')).not.toBe(fingerprint('가나라'))
+  expect(fingerprint('')).toBe(fingerprint(''))
+})
 
 test('환산 비용: 캐시 읽기는 0.1, 1시간 캐시 쓰기는 2, 출력은 5', () => {
   const cost = weighted({
