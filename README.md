@@ -4,7 +4,7 @@
 
 | 플러그인 | 하는 일 |
 |---|---|
-| [token-guard](plugins/token-guard/README.md) | 토큰이 새는 곳을 재서 사용자 화면에만 알린다. 요청당 토큰, 긴 · 쉬었다 돌아온 · 오래된 세션, 시작 비용과 문서 크기, 자동 압축 기준, 금지 MCP |
+| [token-guard](plugins/token-guard/README.md) | 토큰이 새는 곳을 재서 사용자 화면에만 알린다. 요청당 토큰과 그 나눔(다시 보냄 · 새로 넣음 · 출력), 바뀌지 않은 파일 다시 읽기, 긴 · 쉬었다 돌아온 · 오래된 세션, 시작 비용과 문서 크기, 자동 압축 기준, 금지 MCP |
 
 ## 설치
 
@@ -37,3 +37,5 @@ claude plugin install token-guard --marketplace robert-thejaemi/thejaemi-claude-
 ```
 
 `/plugin` 의 Marketplaces 탭에서 이 배포 목록의 자동 갱신을 켜 두면 손으로 하지 않아도 된다.
+
+이미 열려 있는 창은 `/reload-plugins` 를 입력하면 새 판으로 바뀐다.
