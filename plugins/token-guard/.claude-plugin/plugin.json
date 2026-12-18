@@ -1,10 +1,10 @@
 {
   "name": "token-guard",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "author": { "name": "robert-thejaemi" },
   "repository": "https://github.com/robert-thejaemi/thejaemi-claude-plugins",
   "types": "./types/index.d.ts",
-  "description": "토큰이 새는 곳을 재서 사용자에게만 알린다: 요청당 토큰과 그 나눔, 다시 읽기, 긴 · 쉬었다 돌아온 · 오래된 세션, 시작 비용과 문서 크기, 자동 압축 기준, 금지 MCP",
+  "description": "토큰이 새는 곳을 재서 사용자에게만 알린다: 요청당 토큰, 매번 더 읽는 것(다시 읽기 · 많이 읽은 요청 · 세션마다 읽는 문서), 긴 · 쉬었다 돌아온 · 오래된 세션, 자동 압축 기준, 금지 MCP. 기본은 쉬운 한 줄, 자세히 보기를 켜면 숫자와 까닭까지",
   "userConfig": {
     "bannedMcp": {
       "type": "string",
@@ -94,7 +94,7 @@
     "showStatus": {
       "type": "boolean",
       "title": "요청마다 입력창 위 줄 표시",
-      "description": "입력창 위에 이번 요청의 토큰과 그 나눔(다시 보냄 · 새로 넣음 · 출력)을 흐린 두 줄로 보여 준다.",
+      "description": "입력창 위에 이번 요청의 토큰과 평소 대비 배수를 흐린 한 줄로 보여 준다. 자세히 보기를 켜면 그 나눔(다시 보냄 · 새로 넣음 · 출력)까지 두 줄.",
       "default": true
     },
     "rereadWarn": {
@@ -102,6 +102,24 @@
       "title": "다시 읽기 경고",
       "description": "바뀌지 않은 파일을 같은 범위로 다시 읽으면 요청이 끝날 때 알린다. 압축 뒤 다시 읽기는 세지 않는다.",
       "default": true
+    },
+    "bigReadChars": {
+      "type": "number",
+      "title": "많이 읽은 요청 기준(글자)",
+      "description": "한 요청에서 메인 대화가 읽은 파일 · 명령 출력 · 검색 결과의 글자 수가 이보다 많으면 알린다. 0이면 보지 않는다.",
+      "default": 50000
+    },
+    "habitDocs": {
+      "type": "boolean",
+      "title": "세션마다 읽는 문서 경고",
+      "description": "최근 새 세션의 60% 넘게 읽은 같은 문서를 이번 세션에서도 읽으면 알린다(지난 세션이 3개 쌓인 뒤부터).",
+      "default": true
+    },
+    "detail": {
+      "type": "boolean",
+      "title": "자세히 보기",
+      "description": "켜면 입력창 위 줄을 두 줄(환산 · 호출 · 나눔)로, 경고를 세 줄(무슨 일 · 왜 · 할 일)로 보이고, 시작 비용 · 매번 실리는 문서 · 감시 문서 경고도 보인다. 개발자용.",
+      "default": false
     }
   }
 }

@@ -2,16 +2,22 @@ import { expect, test } from 'claude-code/testing'
 
 import {
   adviceFor,
+  adviceSimple,
   fingerprint,
   fixedShare,
   fmt,
+  fmtKo,
+  habitOf,
   isBanned,
   measureDoc,
   median,
+  mergeReads,
   norm,
+  outputOf,
   parseCommit,
   readCfg,
   samePath,
+  simpleLine,
   splitCost,
   splitLine,
   weighted,
@@ -145,6 +151,9 @@ test('설정 기본값', () => {
   expect(readCfg({ bannedMcp: '' }).banned).toEqual([])
   expect(cfg.mcpBlock).toBe(false)
   expect(readCfg({ mcpAction: 'block', bannedMcp: ' Gmail , ' }).banned).toEqual(['gmail'])
+  expect(cfg.detail).toBe(false)
+  expect(cfg.bigReadChars).toBe(50_000)
+  expect(cfg.habitDocs).toBe(true)
 })
 
 test('금지 MCP: 팀 기본값은 Higgsfield · Google 커넥터, 허용 목록이 앞선다', () => {
@@ -156,4 +165,51 @@ test('금지 MCP: 팀 기본값은 Higgsfield · Google 커넥터, 허용 목록
   const designer = readCfg({ allowMcp: 'higgsfield' })
   expect(isBanned('claude.ai Higgsfield', designer.banned, designer.allowed)).toBe(false)
   expect(isBanned('claude.ai Gmail', designer.banned, designer.allowed)).toBe(true)
+})
+
+test('쉬운 숫자: 천 · 만 단위', () => {
+  expect(fmtKo(950)).toBe('950')
+  expect(fmtKo(8_300)).toBe('8천')
+  expect(fmtKo(9_600)).toBe('1만')
+  expect(fmtKo(40_000)).toBe('4만')
+  expect(fmtKo(42_400)).toBe('4.2만')
+  expect(fmtKo(345_000)).toBe('35만')
+  expect(fmtKo(400_000)).toBe('40만')
+})
+
+test('기본 한 줄: 토큰과 평소 대비 배수만', () => {
+  expect(simpleLine(40_000, 0.22)).toBe('token-guard · 이번 요청 토큰 4만 · 평소의 0.2배')
+  expect(simpleLine(40_000, undefined)).toBe('token-guard · 이번 요청 토큰 4만')
+})
+
+test('쉬운 할 일도 까닭에 맞춘다', () => {
+  expect(adviceSimple(3, 50_000, 0.6)).toContain('서브에이전트')
+  expect(adviceSimple(3, 250_000, 0)).toContain('/clear')
+  expect(adviceSimple(20, 50_000, 0)).toContain('나눠')
+})
+
+test('읽은 것: 이름이 같으면 더해 큰 순서로', () => {
+  expect(mergeReads([
+    { label: 'a.md', chars: 10 },
+    { label: 'b.md', chars: 30 },
+    { label: 'a.md', chars: 25 },
+  ])).toEqual([
+    { label: 'a.md', chars: 35 },
+    { label: 'b.md', chars: 30 },
+  ])
+})
+
+test('명령 출력 · 검색 결과의 글자 수', () => {
+  expect(outputOf('Bash', { command: 'git status' }, { stdout: 'abc', stderr: 'de' })).toEqual({ label: '명령 git status', chars: 5 })
+  expect(outputOf('Bash', { command: 'x'.repeat(40) }, { stdout: '', stderr: '' })?.label).toBe(`명령 ${'x'.repeat(24)}…`)
+  expect(outputOf('Grep', { pattern: 'foo' }, { content: 'a\nb', filenames: [] })).toEqual({ label: '검색 foo', chars: 3 })
+  expect(outputOf('Grep', { pattern: 'foo' }, { filenames: ['a', 'bc'] })?.chars).toBe(4)
+  expect(outputOf('Glob', { pattern: '*.md' }, { filenames: ['a.md'] })).toEqual({ label: '파일 찾기 *.md', chars: 4 })
+  expect(outputOf('Edit', {}, {})).toBe(undefined)
+})
+
+test('세션마다 읽는 문서: 지난 세션 3개부터, 60% 넘게 읽었을 때', () => {
+  expect(habitOf('a', [['a'], ['a']])).toBe(undefined)
+  expect(habitOf('a', [['a'], ['a'], []])).toEqual({ hits: 2, of: 3 })
+  expect(habitOf('a', [['a'], [], [], []])).toBe(undefined)
 })

@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, ModelUsage, PluginOptions, Register, TurnUsage } from 'claude-code'
 
-import type { TokenGuardLine, TokenGuardWarn } from '../types'
+import type { TokenGuardLine, TokenGuardWarn, TokenGuardWarnLine } from '../types'
 
 type $ = EngineInterface
 
@@ -19,6 +19,9 @@ const MEM_MIN_DELTA = 500 // 메모리 파일이 이만큼은 늘어야 경고(�
 const MEM_GROWTH = 0.2 // 그리고 20% 넘게
 const LONG_STEP = 50_000 // 긴 세션 경고 뒤 이만큼 더 커질 때마다 한 줄
 const IDLE_REBLOCK_MS = 10 * 60_000 // 한 번 멈춘 뒤 다시 막지 않는 시간
+const KEEP_DOC_SESSIONS = 10 // 세션마다 읽는 문서를 가리는 최근 세션 수
+const MIN_DOC_SESSIONS = 3 // 이만큼 쌓이기 전에는 세션마다 읽는 문서를 가리지 않는다
+const HABIT_RATIO = 0.6 // 지난 세션의 이 비율 넘게 읽은 문서면 세션마다 읽는 문서
 
 // ───────────── 설정 ─────────────
 
@@ -39,6 +42,9 @@ export type Cfg = {
   docLineCapChars: number
   showStatus: boolean
   rereadWarn: boolean
+  detail: boolean
+  bigReadChars: number
+  habitDocs: boolean
 }
 
 function num(o: PluginOptions, k: string, d: number): number {
@@ -75,6 +81,9 @@ export function readCfg(o: PluginOptions): Cfg {
     docLineCapChars: num(o, 'docLineCapChars', 300),
     showStatus: bool(o, 'showStatus', true),
     rereadWarn: bool(o, 'rereadWarn', true),
+    detail: bool(o, 'detail', false),
+    bigReadChars: num(o, 'bigReadChars', 50_000),
+    habitDocs: bool(o, 'habitDocs', true),
   }
 }
 
@@ -152,6 +161,23 @@ export function fmt(n: number): string {
   return String(Math.round(n))
 }
 
+/** 비개발자용 숫자: 천 · 만 단위. */
+export function fmtKo(n: number): string {
+  if (n >= 100_000) return `${Math.round(n / 10_000)}만`
+  if (n >= 10_000) return `${(n / 10_000).toFixed(1).replace(/\.0$/, '')}만`
+  if (n >= 1_000) {
+    const k = Math.round(n / 1000)
+    return k >= 10 ? '1만' : `${k}천`
+  }
+  return String(Math.round(n))
+}
+
+/** 입력창 위 기본 한 줄: 이번 요청의 토큰(환산)과 평소 대비 배수만. */
+export function simpleLine(total: number, ratio: number | undefined): string {
+  const head = `token-guard · 이번 요청 토큰 ${fmtKo(total)}`
+  return ratio === undefined ? head : `${head} · 평소의 ${ratio.toFixed(1)}배`
+}
+
 export function norm(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]/g, '')
 }
@@ -226,9 +252,33 @@ export function adviceFor(steps: number, avgCtx: number, subShare: number): stri
   return '큰 파일 · 긴 명령 출력 · 여러 장의 그림을 한꺼번에 읽지 않았는지 보세요.'
 }
 
+/** 비싼 요청의 할 일(쉬운 말). */
+export function adviceSimple(steps: number, avgCtx: number, subShare: number): string {
+  if (subShare >= 0.5) return '서브에이전트가 절반 넘게 썼습니다. 꼭 필요한 일만 맡기세요.'
+  if (avgCtx >= 200_000) return '대화가 길어서입니다. 하던 일을 마무리하고 /clear 로 새로 시작하세요.'
+  if (steps >= 15) return '한 번에 많은 일을 시켰습니다. 일을 작게 나눠 시키세요.'
+  return '큰 파일이나 그림을 한꺼번에 많이 읽었을 수 있습니다. 필요한 것만 읽게 하세요.'
+}
+
+/** 한 요청에서 읽은 것(파일 · 명령 출력 · 검색 결과). 이름이 같으면 더해 큰 순서로. */
+export function mergeReads(reads: readonly { label: string; chars: number }[]): { label: string; chars: number }[] {
+  const m = new Map<string, number>()
+  for (const r of reads) m.set(r.label, (m.get(r.label) ?? 0) + r.chars)
+  return [...m].map(([label, chars]) => ({ label, chars })).sort((a, b) => b.chars - a.chars)
+}
+
+/** 세션마다 읽는 문서인지: 지난 세션(각각 읽은 파일 목록)의 HABIT_RATIO 넘게 읽었으면 그 수를 돌려준다. */
+export function habitOf(file: string, prev: readonly (readonly string[])[]): { hits: number; of: number } | undefined {
+  if (prev.length < MIN_DOC_SESSIONS) return undefined
+  const hits = prev.filter(s => s.includes(file)).length
+  return hits / prev.length >= HABIT_RATIO ? { hits, of: prev.length } : undefined
+}
+
 // ───────────── 프로젝트 기록 ($.store) ─────────────
 
-type ProjectStats = { reqs: number[]; bases: number[]; mem: Record<string, number> }
+/** docSess: 최근 새 세션마다 메인 대화가 읽은 파일(경로 소문자). k 는 세션을 가리는 값. */
+type DocSession = { k: string; files: string[] }
+type ProjectStats = { reqs: number[]; bases: number[]; mem: Record<string, number>; docSess: DocSession[] }
 
 function asStats(v: unknown): ProjectStats {
   const o = (typeof v === 'object' && v !== null ? v : {}) as Partial<ProjectStats>
@@ -237,7 +287,16 @@ function asStats(v: unknown): ProjectStats {
   if (typeof o.mem === 'object' && o.mem !== null) {
     for (const [k, n] of Object.entries(o.mem)) if (typeof n === 'number') mem[k] = n
   }
-  return { reqs: nums(o.reqs), bases: nums(o.bases), mem }
+  const docSess: DocSession[] = []
+  if (Array.isArray(o.docSess)) {
+    for (const d of o.docSess as unknown[]) {
+      const x = d as Partial<DocSession>
+      if (typeof x.k === 'string' && Array.isArray(x.files)) {
+        docSess.push({ k: x.k, files: x.files.filter((f): f is string => typeof f === 'string') })
+      }
+    }
+  }
+  return { reqs: nums(o.reqs), bases: nums(o.bases), mem, docSess }
 }
 
 // ───────────── 모듈 ─────────────
@@ -255,6 +314,11 @@ type Session = {
   compactWindow: number | undefined
   compactions: number
   longWarnedAt: number
+  overWarnedAt: number
+  checkedModel: string // 자동 압축 기준을 본 모델. 모델이 바뀌면 다시 본다
+  sessionKey: string // 세션마다 읽는 문서 기록에서 이 세션을 가리는 값
+  docReads: Map<string, { name: string; chars: number }> // 이 세션 메인 대화가 읽은 파일
+  habitWarned: Set<string>
   idleBlockedAt: number
   noUsage: number
   formatWarned: boolean
@@ -265,6 +329,8 @@ type Session = {
   sub: { cost: number; count: number }
   reads: Map<string, string> // 읽은 자리(에이전트 · 경로 · 범위) → 내용 지문. 압축하면 비운다
   reread: { count: number; chars: number; files: string[] } // 이번 요청의 다시 읽기
+  reqReads: { label: string; chars: number }[] // 이번 요청에 메인 대화가 읽은 것
+  reqDocs: Set<string> // 이번 요청에 메인 대화가 읽은 파일
 }
 
 function newSession(): Session {
@@ -278,6 +344,11 @@ function newSession(): Session {
     compactWindow: undefined,
     compactions: 0,
     longWarnedAt: 0,
+    overWarnedAt: 0,
+    checkedModel: '',
+    sessionKey: '',
+    docReads: new Map(),
+    habitWarned: new Set(),
     idleBlockedAt: 0,
     noUsage: 0,
     formatWarned: false,
@@ -288,6 +359,8 @@ function newSession(): Session {
     sub: { cost: 0, count: 0 },
     reads: new Map(),
     reread: { count: 0, chars: 0, files: [] },
+    reqReads: [],
+    reqDocs: new Set(),
   }
 }
 
@@ -296,10 +369,16 @@ let S: Session = newSession()
 /** 입력창 위 한 줄(요청당 토큰). 플러그인 상태 줄은 ⚠ 머리가 붙어 경고처럼 보여서 쓰지 않는다. */
 const lineAtom = atom({ plugin: 'token-guard', key: 'line' } as const, null as TokenGuardLine)
 
-/** 입력창 위 주황 경고 줄. 사용자가 다음 말을 보내면 비운다. 대화 기록의 흐린 줄은 색을 줄 수 없어서 쓰지 않는다. */
-const warnAtom = atom({ plugin: 'token-guard', key: 'warn' } as const, null as TokenGuardWarn)
+/** 입력창 위 경고 줄(주황, 자동 압축 기준을 넘으면 빨강). 사용자가 다음 말을 보내면 비운다. 대화 기록의 흐린 줄은 색을 줄 수 없어서 쓰지 않는다. */
+const warnAtom = atom({ plugin: 'token-guard', key: 'warn' } as const, null as TokenGuardWarn, { shape: 'warn-2' })
 const WARN_MAX_LINES = 12
-let warnLines: string[] = []
+let warnLines: TokenGuardWarnLine[] = []
+
+/**
+ * 경고 하나. simple 은 기본 화면의 한 줄(무슨 일과 할 일), detail 은 자세히 보기의 세 줄(무슨 일 · 왜 · 할 일).
+ * simple 이 없으면 자세히 보기에서만 보인다.
+ */
+type Warn = { simple?: string; detail: readonly string[]; isRed?: boolean }
 
 function errMsg(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -310,11 +389,15 @@ function logError($: $, where: string, err: unknown): void {
   $.ui.log(`token-guard 오류 (${where}): ${errMsg(err)} · 작업은 그대로 진행됩니다. 되풀이되면 플러그인을 갱신해 주세요.`)
 }
 
-/** 경고는 입력창 위에 주황으로 보인다(모델에 가지 않음). 같은 종류는 두 번째부터 첫 줄만. */
-async function say($: $, kind: string, lines: readonly string[]): Promise<void> {
-  const shown = S.detailed.has(kind) ? [lines[0]!] : lines.map((l, i) => (i === 0 ? l : `  ${l}`))
+/** 경고는 입력창 위에 보인다(모델에 가지 않음). 자세히 보기에서는 같은 종류가 두 번째부터 첫 줄만. */
+async function say($: $, kind: string, w: Warn): Promise<void> {
+  let shown: readonly string[]
+  if (cfg.detail) shown = S.detailed.has(kind) ? [w.detail[0]!] : w.detail.map((l, i) => (i === 0 ? l : `  ${l}`))
+  else if (w.simple !== undefined) shown = [w.simple]
+  else return
   S.detailed.add(kind)
-  warnLines = [...warnLines, ...shown].slice(-WARN_MAX_LINES)
+  const isRed = w.isRed === true
+  warnLines = [...warnLines, ...shown.map(text => ({ text, isRed }))].slice(-WARN_MAX_LINES)
   await update($, warnAtom, () => [...warnLines])
   $.ui.invalidate('ui.render')
 }
@@ -394,6 +477,7 @@ async function onSessionStart($: $, e: StartInfo): Promise<void> {
   await update($, warnAtom, () => null)
   $.ui.invalidate('ui.render')
   S.isFresh = e.source === 'startup' || e.source === 'clear'
+  if (S.isFresh) S.sessionKey = `${await $.session.id()}:${await $.clock.now()}` // /clear 뒤는 다른 세션으로 센다
   const away = e.seconds_since_last_response
   if ((e.source === 'resume' || e.source === 'fork') && away !== undefined) {
     S.lastResponseAt = (await $.clock.now()) - away * 1000
@@ -403,18 +487,21 @@ async function onSessionStart($: $, e: StartInfo): Promise<void> {
       const days = Math.floor(hours / 24)
       const when = days > 0 ? `${days}일 ${Math.round(hours - days * 24)}시간` : `${Math.round(hours)}시간`
       const usd = e.estimated_cache_write_usd !== undefined ? `(약 $${e.estimated_cache_write_usd.toFixed(2)}, 추정)` : ''
-      await say($, 'old', [
-        `⚠ 오래된 세션을 이어 씁니다: 마지막 응답 뒤 ${when}, 컨텍스트 ${fmt(S.lastCtx)}.`,
-        `왜: 그사이 바뀐 파일과 결정을 Claude는 옛것으로 알고 있습니다. 첫 요청은 캐시가 지나서 ${fmt(S.lastCtx)}를 처음부터 다시 저장합니다${usd}.`,
-        '할 일: 이어서 할 일이 아니면 새 세션으로 시작하세요. 이어서 한다면 바뀐 파일을 다시 읽게 하세요.',
-      ])
+      await say($, 'old', {
+        simple: `⚠ ${when} 지난 대화를 이어 씁니다. 이어서 할 일이 아니면 /clear 로 새로 시작하세요.`,
+        detail: [
+          `⚠ 오래된 세션을 이어 씁니다: 마지막 응답 뒤 ${when}, 컨텍스트 ${fmt(S.lastCtx)}.`,
+          `왜: 그사이 바뀐 파일과 결정을 Claude는 옛것으로 알고 있습니다. 첫 요청은 캐시가 지나서 ${fmt(S.lastCtx)}를 처음부터 다시 저장합니다${usd}.`,
+          '할 일: 이어서 할 일이 아니면 새 세션으로 시작하세요. 이어서 한다면 바뀐 파일을 다시 읽게 하세요.',
+        ],
+      })
     }
   }
 }
 
 type TurnEnd = { agentId?: string; usage?: TurnUsage; reason: string }
 
-/** 요청 하나의 끝: 요청당 토큰 · 긴 세션 · 첫 요청 뒤 점검. */
+/** 요청 하나의 끝: 요청당 토큰 · 읽은 것 · 긴 세션 · 첫 요청 뒤 점검 · 모델이 바뀌면 자동 압축 다시 보기. */
 async function onTurnComplete($: $, e: TurnEnd): Promise<void> {
   if (e.agentId !== undefined) {
     if (e.usage) {
@@ -428,9 +515,12 @@ async function onTurnComplete($: $, e: TurnEnd): Promise<void> {
     if (e.reason === 'answer') S.noUsage += 1
     if (S.noUsage >= 2 && !S.formatWarned) {
       S.formatWarned = true
-      await say($, 'format', [
-        '⚠ token-guard: 이번 요청의 사용량을 읽지 못했습니다. Claude Code 업데이트로 형식이 바뀌었을 수 있습니다. 숫자가 빠진 것이지 0이 아닙니다. 플러그인을 갱신해 주세요.',
-      ])
+      await say($, 'format', {
+        simple: '⚠ token-guard: 사용량을 읽지 못했습니다. 플러그인을 갱신해 주세요.',
+        detail: [
+          '⚠ token-guard: 이번 요청의 사용량을 읽지 못했습니다. Claude Code 업데이트로 형식이 바뀌었을 수 있습니다. 숫자가 빠진 것이지 0이 아닙니다. 플러그인을 갱신해 주세요.',
+        ],
+      })
     }
     return
   }
@@ -442,8 +532,13 @@ async function onTurnComplete($: $, e: TurnEnd): Promise<void> {
   S.sub = { cost: 0, count: 0 }
   const reread = S.reread
   S.reread = { count: 0, chars: 0, files: [] }
+  const reads = mergeReads(S.reqReads)
+  S.reqReads = []
+  const reqDocs = S.reqDocs
+  S.reqDocs = new Set()
   const parts3 = splitCost(e.usage)
-  const bd = (await $.session.usage({ breakdown: 'summary' })).context.breakdown
+  const usage = await $.session.usage({ breakdown: 'summary' })
+  const bd = usage.context.breakdown
   const share = bd ? fixedShare(bd.categories) : undefined
   const split = splitLine(parts3, share, reread)
   const total = weighted(e.usage) + sub.cost
@@ -453,90 +548,181 @@ async function onTurnComplete($: $, e: TurnEnd): Promise<void> {
   const ratio = med !== undefined && med > 0 ? total / med : undefined
 
   if (cfg.showStatus) {
-    const head =
-      ratio !== undefined
-        ? `이번 요청 ${fmt(total)}(환산, 보통 ${fmt(med!)}의 ${ratio.toFixed(1)}배)`
-        : `이번 요청 ${fmt(total)}(환산)`
-    const parts = [head, `호출 ${S.cur.steps}번 × 평균 ${fmt(avgCtx)}`]
-    if (sub.count > 0) parts.push(`서브에이전트 ${sub.count}개 ${fmt(sub.cost)}`)
-    parts.push(`컨텍스트 ${fmt(S.lastCtx)}`)
-    await update($, lineAtom, () => `token-guard · ${parts.join(' · ')}\n${split}`)
+    let text: string
+    if (cfg.detail) {
+      const head =
+        ratio !== undefined
+          ? `이번 요청 ${fmt(total)}(환산, 보통 ${fmt(med!)}의 ${ratio.toFixed(1)}배)`
+          : `이번 요청 ${fmt(total)}(환산)`
+      const parts = [head, `호출 ${S.cur.steps}번 × 평균 ${fmt(avgCtx)}`]
+      if (sub.count > 0) parts.push(`서브에이전트 ${sub.count}개 ${fmt(sub.cost)}`)
+      parts.push(`컨텍스트 ${fmt(S.lastCtx)}`)
+      text = `token-guard · ${parts.join(' · ')}\n${split}`
+    } else {
+      text = simpleLine(total, ratio)
+    }
+    await update($, lineAtom, () => text)
     $.ui.invalidate('ui.render') // 줄을 다시 그리게 한다
   }
 
   if (ratio !== undefined && ratio >= cfg.requestWarnRatio && total >= cfg.requestFloor) {
     const subText = sub.count > 0 ? `, 서브에이전트 ${sub.count}개가 ${fmt(sub.cost)}` : ''
-    await say($, 'spike', [
-      `⚠ 이번 요청이 이 프로젝트 보통의 ${ratio.toFixed(1)}배입니다 (${fmt(total)}, 보통 ${fmt(med!)}).`,
-      `왜: 요청 하나의 비용은 대략 '호출 수 × 컨텍스트 크기'입니다. 이번은 호출 ${S.cur.steps}번 × 평균 ${fmt(avgCtx)}${subText}. 나눠 보면 ${split.replace(/^\s*└ /, '')}.`,
-      `할 일: ${adviceFor(S.cur.steps, avgCtx, total > 0 ? sub.cost / total : 0)}`,
-    ])
+    const subShare = total > 0 ? sub.cost / total : 0
+    await say($, 'spike', {
+      simple: `⚠ 이번 요청이 평소의 ${ratio.toFixed(1)}배를 썼습니다. ${adviceSimple(S.cur.steps, avgCtx, subShare)}`,
+      detail: [
+        `⚠ 이번 요청이 이 프로젝트 보통의 ${ratio.toFixed(1)}배입니다 (${fmt(total)}, 보통 ${fmt(med!)}).`,
+        `왜: 요청 하나의 비용은 대략 '호출 수 × 컨텍스트 크기'입니다. 이번은 호출 ${S.cur.steps}번 × 평균 ${fmt(avgCtx)}${subText}. 나눠 보면 ${split.replace(/^\s*└ /, '')}.`,
+        `할 일: ${adviceFor(S.cur.steps, avgCtx, subShare)}`,
+      ],
+    })
   }
 
   if (cfg.rereadWarn && reread.count > 0) {
-    await say($, 'reread', [
-      `⚠ 바뀌지 않은 파일을 다시 읽었습니다: ${reread.files.join(', ')} (${reread.count}번, ${fmt(reread.chars)}자).`,
-      '왜: 앞에서 읽은 내용이 컨텍스트에 그대로 있는데 같은 내용이 한 번 더 실렸습니다. 이 요청의 남은 호출과 이후 모든 요청에 그만큼 더 보냅니다.',
-      "할 일: 앞에서 읽은 내용을 쓰라고 하거나, 규칙 문서에 '바뀌지 않은 파일은 다시 읽지 않는다'를 적어 두세요. 압축한 뒤 다시 읽는 것은 세지 않습니다.",
-    ])
+    await say($, 'reread', {
+      simple: `⚠ Claude가 바뀌지 않은 파일을 또 읽었습니다: ${reread.files.join(', ')}. '앞에서 읽은 내용을 쓰라'고 말하세요.`,
+      detail: [
+        `⚠ 바뀌지 않은 파일을 다시 읽었습니다: ${reread.files.join(', ')} (${reread.count}번, ${fmt(reread.chars)}자).`,
+        '왜: 앞에서 읽은 내용이 컨텍스트에 그대로 있는데 같은 내용이 한 번 더 실렸습니다. 이 요청의 남은 호출과 이후 모든 요청에 그만큼 더 보냅니다.',
+        "할 일: 앞에서 읽은 내용을 쓰라고 하거나, 규칙 문서에 '바뀌지 않은 파일은 다시 읽지 않는다'를 적어 두세요. 압축한 뒤 다시 읽는 것은 세지 않습니다.",
+      ],
+    })
   }
+
+  // 많이 읽은 요청: 파일 · 명령 출력 · 검색 결과의 글자 수
+  const readChars = reads.reduce((a, r) => a + r.chars, 0)
+  if (cfg.bigReadChars > 0 && readChars >= cfg.bigReadChars) {
+    const top = reads.slice(0, 3)
+    await say($, 'bigread', {
+      simple: `⚠ 이번 요청에서 글자 ${fmtKo(readChars)} 자를 읽었습니다(큰 것: ${top.map(r => `${r.label} ${fmtKo(r.chars)}`).join(', ')}). 필요한 부분만 읽게 하세요.`,
+      detail: [
+        `⚠ 많이 읽은 요청: 파일 · 명령 출력 · 검색 결과 ${fmt(readChars)}자 (기준 ${fmt(cfg.bigReadChars)}자). 큰 것: ${top.map(r => `${r.label} ${fmt(r.chars)}자`).join(', ')}.`,
+        '왜: 읽은 내용은 컨텍스트에 남아, 이 세션의 남은 모든 호출에 다시 실립니다.',
+        '할 일: 파일 전체 대신 필요한 절이나 줄 범위만 읽게 하고, 긴 명령 출력은 줄여서 보게 하세요.',
+      ],
+    })
+  }
+
+  // 세션마다 읽는 문서: 새 세션마다 읽는 같은 파일
+  if (cfg.habitDocs && S.isFresh && S.sessionKey !== '') {
+    const prev = stats.docSess.filter(d => d.k !== S.sessionKey).map(d => d.files)
+    const found: { name: string; chars: number; hits: number; of: number }[] = []
+    for (const f of reqDocs) {
+      if (S.habitWarned.has(f)) continue
+      const h = habitOf(f, prev)
+      const r = S.docReads.get(f)
+      if (h === undefined || r === undefined) continue
+      S.habitWarned.add(f)
+      found.push({ name: r.name, chars: r.chars, hits: h.hits, of: h.of })
+    }
+    if (found.length > 0) {
+      const sum = found.reduce((a, d) => a + d.chars, 0)
+      await say($, 'habit', {
+        simple: `⚠ 세션마다 읽는 문서입니다: ${found.map(d => d.name).join(', ')} (글자 ${fmtKo(sum)} 자). 새 세션마다 같은 비용이 드니, 꼭 필요한 내용만 남기고 줄이세요.`,
+        detail: [
+          `⚠ 세션마다 읽는 문서: ${found.map(d => `${d.name} ${fmt(d.chars)}자(최근 세션 ${d.of}번 중 ${d.hits}번)`).join(', ')}.`,
+          '왜: 세션마다 처음 읽는 것이라 다시 읽기로 잡히지 않지만, 새 세션마다 같은 양을 쓰고 그 세션의 모든 호출에 함께 실립니다.',
+          '할 일: 문서를 줄이거나 나누고, 시작할 때 전체를 읽지 않고 필요한 절만 읽도록 규칙을 고치세요.',
+        ],
+      })
+    }
+    const mine = stats.docSess.find(d => d.k === S.sessionKey)
+    const files = [...S.docReads.keys()]
+    if (mine) mine.files = files
+    else stats.docSess = [...stats.docSess, { k: S.sessionKey, files }].slice(-KEEP_DOC_SESSIONS)
+  }
+
   stats.reqs = [...stats.reqs, total].slice(-KEEP_REQUESTS)
 
   if (!S.firstTurnDone) {
     S.firstTurnDone = true
-    await firstTurnChecks($, stats)
+    S.checkedModel = e.usage.model
+    await firstTurnChecks($, stats, usage)
+  } else if (e.usage.model !== S.checkedModel) {
+    // 세션 도중 /model 로 바꿨다: 자동 압축 기준을 다시 본다
+    S.checkedModel = e.usage.model
+    S.detailed.delete('autocompact')
+    await checkAutoCompact($, usage)
   }
 
-  const limit = Math.min(cfg.longSessionTokens, S.compactWindow !== undefined ? S.compactWindow * 0.75 : Infinity)
-  if (S.lastCtx >= limit && (S.longWarnedAt === 0 || S.lastCtx >= S.longWarnedAt + LONG_STEP)) {
-    S.longWarnedAt = S.lastCtx
-    const first = S.firstStepCtx
-    const times = first !== undefined && first > 0 ? ` 지금 호출 한 번이 이 세션 첫 호출의 ${(S.lastCtx / first).toFixed(1)}배입니다.` : ''
-    await say($, 'long', [
-      `⚠ 긴 세션: 컨텍스트 ${fmt(S.lastCtx)}${S.compactions > 0 ? `, 압축 ${S.compactions}번` : ''}.`,
-      `왜: 요청마다 대화 전체를 다시 보냅니다.${times} 압축하면 세부가 빠져 문서를 다시 읽게 됩니다.`,
-      '할 일: 이 작업이 끝났으면 남길 것을 적고 /clear 하거나 새 세션으로 시작하세요.',
-    ])
+  const target = cfg.autoCompactTarget
+  if (S.lastCtx > target) {
+    // 자동 압축 기준을 넘음: 빨강
+    if (S.overWarnedAt === 0 || S.lastCtx >= S.overWarnedAt + LONG_STEP) {
+      S.overWarnedAt = S.lastCtx
+      S.longWarnedAt = S.lastCtx
+      await say($, 'over', {
+        isRed: true,
+        simple: `⚠ 대화가 ${fmtKo(target)} 토큰을 넘어 요청마다 아주 비쌉니다. 지금 /clear 로 새로 시작하세요.`,
+        detail: [
+          `⚠ 컨텍스트 ${fmt(S.lastCtx)}: 자동 압축 기준 ${fmt(target)}을 넘었습니다${S.compactions > 0 ? ` (압축 ${S.compactions}번)` : ''}.`,
+          '왜: 기준을 넘었다는 것은 자동 압축 창이 기준보다 크거나, 꺼져 있거나, 압축이 듣지 않았다는 뜻입니다. 요청마다 대화 전체를 다시 보냅니다.',
+          `할 일: 남길 것을 적고 /clear 하세요. 자동 압축 창은 /autocompact ${fmt(target)} 로 맞춥니다.`,
+        ],
+      })
+    }
+  } else {
+    const limit = Math.min(cfg.longSessionTokens, S.compactWindow !== undefined ? S.compactWindow * 0.75 : Infinity)
+    if (S.lastCtx >= limit && (S.longWarnedAt === 0 || S.lastCtx >= S.longWarnedAt + LONG_STEP)) {
+      S.longWarnedAt = S.lastCtx
+      const first = S.firstStepCtx
+      const times = first !== undefined && first > 0 ? ` 지금 호출 한 번이 이 세션 첫 호출의 ${(S.lastCtx / first).toFixed(1)}배입니다.` : ''
+      await say($, 'long', {
+        simple: '⚠ 대화가 길어져 요청마다 비용이 큽니다. 하던 일을 마무리하고 /clear 로 새로 시작하세요.',
+        detail: [
+          `⚠ 긴 세션: 컨텍스트 ${fmt(S.lastCtx)}${S.compactions > 0 ? `, 압축 ${S.compactions}번` : ''}.`,
+          `왜: 요청마다 대화 전체를 다시 보냅니다.${times} 압축하면 세부가 빠져 문서를 다시 읽게 됩니다.`,
+          '할 일: 이 작업이 끝났으면 남길 것을 적고 /clear 하거나 새 세션으로 시작하세요.',
+        ],
+      })
+    }
   }
 
   await saveStats($, stats)
 }
 
-/** 첫 요청이 끝난 뒤 한 번: 자동 압축 · 금지 MCP · 시작 비용 · 문서 크기. */
-async function firstTurnChecks($: $, stats: ProjectStats): Promise<void> {
-  const usage = await $.session.usage({ breakdown: 'summary' })
+type SessionUsage = Awaited<ReturnType<$['session']['usage']>>
+
+/** 자동 압축 기준: 모델 창이 기준보다 큰데 자동 압축 창이 기준과 다르거나 꺼져 있으면 알린다. 모두에게 보인다. */
+async function checkAutoCompact($: $, usage: SessionUsage): Promise<void> {
   const window = usage.context.window
   const bd = usage.context.breakdown
+  if (!bd) return
+  S.compactWindow = bd.isAutoCompactEnabled ? bd.rawMaxTokens : undefined
+  const target = cfg.autoCompactTarget
+  if (window <= target) return
+  const isEnv = bd.autocompactSource === 'env'
+  const fix = isEnv
+    ? `환경 변수 CLAUDE_CODE_AUTO_COMPACT_WINDOW 를 ${target}으로 바꾸거나 지우세요.`
+    : `/autocompact ${fmt(target)} 를 입력하면 이 모델에 저장됩니다.`
+  const fixSimple = isEnv ? '환경 변수 CLAUDE_CODE_AUTO_COMPACT_WINDOW 를 지우세요.' : `/autocompact ${fmt(target)} 를 입력하세요.`
+  if (!bd.isAutoCompactEnabled) {
+    await say($, 'autocompact', {
+      simple: `⚠ 자동 압축이 꺼져 있어 대화가 끝없이 커집니다. ${fixSimple}`,
+      detail: [
+        `⚠ 자동 압축이 꺼져 있습니다 (모델 창 ${fmt(window)}, 기준 ${fmt(target)}).`,
+        '왜: 압축 없이 컨텍스트가 창 끝까지 커지면 호출 한 번이 그만큼 비싸집니다.',
+        `할 일: ${fix}`,
+      ],
+    })
+  } else if (bd.rawMaxTokens !== target) {
+    const why =
+      bd.rawMaxTokens > target
+        ? '왜: 창이 크면 압축 전까지 컨텍스트가 커져서, 호출 한 번이 그만큼 비싸집니다.'
+        : '왜: 창이 작으면 압축이 잦아 세부가 빠지고, 문서를 다시 읽느라 또 씁니다.'
+    await say($, 'autocompact', {
+      simple: `⚠ 자동 압축 기준이 ${fmtKo(bd.rawMaxTokens)}입니다(팀 기준 ${fmtKo(target)}). ${fixSimple}`,
+      detail: [`⚠ 자동 압축 창이 ${fmt(bd.rawMaxTokens)}입니다 (기준 ${fmt(target)}, 정한 곳: ${bd.autocompactSource}).`, why, `할 일: ${fix}`],
+    })
+  }
+}
+
+/** 첫 요청이 끝난 뒤 한 번: 자동 압축 · 금지 MCP · 시작 비용 · 문서 크기. */
+async function firstTurnChecks($: $, stats: ProjectStats, usage: SessionUsage): Promise<void> {
+  const bd = usage.context.breakdown
+  await checkAutoCompact($, usage)
 
   if (bd) {
-    S.compactWindow = bd.isAutoCompactEnabled ? bd.rawMaxTokens : undefined
-
-    // 자동 압축 기준
-    const target = cfg.autoCompactTarget
-    if (window > target) {
-      const fix =
-        bd.autocompactSource === 'env'
-          ? `환경 변수 CLAUDE_CODE_AUTO_COMPACT_WINDOW 를 ${target}으로 바꾸거나 지우세요.`
-          : `/autocompact ${fmt(target)} 를 입력하면 이 모델에 저장됩니다.`
-      if (!bd.isAutoCompactEnabled) {
-        await say($, 'autocompact', [
-          `⚠ 자동 압축이 꺼져 있습니다 (모델 창 ${fmt(window)}, 기준 ${fmt(target)}).`,
-          '왜: 압축 없이 컨텍스트가 창 끝까지 커지면 호출 한 번이 그만큼 비싸집니다.',
-          `할 일: ${fix}`,
-        ])
-      } else if (bd.rawMaxTokens !== target) {
-        const why =
-          bd.rawMaxTokens > target
-            ? '왜: 창이 크면 압축 전까지 컨텍스트가 커져서, 호출 한 번이 그만큼 비싸집니다.'
-            : '왜: 창이 작으면 압축이 잦아 세부가 빠지고, 문서를 다시 읽느라 또 씁니다.'
-        await say($, 'autocompact', [
-          `⚠ 자동 압축 창이 ${fmt(bd.rawMaxTokens)}입니다 (기준 ${fmt(target)}, 정한 곳: ${bd.autocompactSource}).`,
-          why,
-          `할 일: ${fix}`,
-        ])
-      }
-    }
-
     // 금지 MCP (목록이 있을 때만)
     if (cfg.banned.length > 0) {
       const servers = new Map<string, number>()
@@ -544,15 +730,18 @@ async function firstTurnChecks($: $, stats: ProjectStats): Promise<void> {
       for (const s of S.seenServers) if (!servers.has(s)) servers.set(s, 0)
       const hits = [...servers].filter(([s]) => isBanned(s, cfg.banned, cfg.allowed) && !S.blockedServers.has(s))
       if (hits.length > 0) {
-        await say($, 'mcp', [
-          `⚠ 금지 MCP가 켜져 있습니다: ${hits.map(([s, t]) => (t > 0 ? `${s}(${fmt(t)})` : s)).join(', ')}.`,
-          '왜: 켜진 MCP의 도구 설명은, 필요할 때 읽는 방식이어도 이름 목록이 요청마다 실립니다.',
-          '할 일: /mcp 에서 끄세요. 설정의 금지 MCP 처리를 block 으로 바꾸면 다음 세션부터 연결을 막습니다. 일에 꼭 쓰는 MCP면(예: 디자이너의 Higgsfield) 설정의 허용 MCP에 이름을 넣으세요.',
-        ])
+        await say($, 'mcp', {
+          simple: `⚠ 팀에서 쓰지 않기로 한 MCP가 켜져 있습니다: ${hits.map(([s]) => s).join(', ')}. /mcp 에서 끄세요. 일에 꼭 쓰는 것이면 설정의 허용 MCP에 넣으세요.`,
+          detail: [
+            `⚠ 금지 MCP가 켜져 있습니다: ${hits.map(([s, t]) => (t > 0 ? `${s}(${fmt(t)})` : s)).join(', ')}.`,
+            '왜: 켜진 MCP의 도구 설명은, 필요할 때 읽는 방식이어도 이름 목록이 요청마다 실립니다.',
+            '할 일: /mcp 에서 끄세요. 설정의 금지 MCP 처리를 block 으로 바꾸면 다음 세션부터 연결을 막습니다. 일에 꼭 쓰는 MCP면(예: 디자이너의 Higgsfield) 설정의 허용 MCP에 이름을 넣으세요.',
+          ],
+        })
       }
     }
 
-    // 시작 비용: 새 세션의 첫 호출에 실린 양
+    // 시작 비용: 새 세션의 첫 호출에 실린 양(자세히 보기에서만)
     const base = S.firstStepCtx
     if (S.isFresh && base !== undefined) {
       const medBase = stats.bases.length >= MIN_SAMPLES_BASE ? median(stats.bases) : undefined
@@ -563,16 +752,18 @@ async function firstTurnChecks($: $, stats: ProjectStats): Promise<void> {
           .slice(0, 3)
           .map(c => `${c.name} ${fmt(c.tokens)}`)
           .join(', ')
-        await say($, 'base', [
-          `⚠ 시작 비용이 늘었습니다: 매번 실리는 양 ${fmt(base)} (이 프로젝트 보통 ${fmt(medBase)}, +${Math.round((base / medBase - 1) * 100)}%).`,
-          `왜: 시스템 프롬프트 · CLAUDE.md · 메모리 · 스킬 목록 · MCP 도구는 요청마다 다시 실립니다. 큰 것: ${top}.`,
-          '할 일: 커진 문서를 줄이거나, 안 쓰는 플러그인 · MCP를 끄세요.',
-        ])
+        await say($, 'base', {
+          detail: [
+            `⚠ 시작 비용이 늘었습니다: 매번 실리는 양 ${fmt(base)} (이 프로젝트 보통 ${fmt(medBase)}, +${Math.round((base / medBase - 1) * 100)}%).`,
+            `왜: 시스템 프롬프트 · CLAUDE.md · 메모리 · 스킬 목록 · MCP 도구는 요청마다 다시 실립니다. 큰 것: ${top}.`,
+            '할 일: 커진 문서를 줄이거나, 안 쓰는 플러그인 · MCP를 끄세요.',
+          ],
+        })
       }
       stats.bases = [...stats.bases, base].slice(-KEEP_BASES)
     }
 
-    // 매번 실리는 문서(CLAUDE.md · 메모리)가 커졌는지
+    // 매번 실리는 문서(CLAUDE.md · 메모리)가 커졌는지(자세히 보기에서만)
     const grown: string[] = []
     for (const f of bd.memoryFiles) {
       const prev = stats.mem[f.path]
@@ -582,23 +773,27 @@ async function firstTurnChecks($: $, stats: ProjectStats): Promise<void> {
       stats.mem[f.path] = f.tokens
     }
     if (grown.length > 0) {
-      await say($, 'memory', [
-        `⚠ 매번 실리는 문서가 커졌습니다: ${grown.join(', ')}.`,
-        '왜: 이 파일은 세션마다 통째로 실려 모든 요청에 비용이 붙습니다.',
-        '할 일: 끝난 일과 겹치는 줄을 지우고, 자세한 내용은 필요할 때 읽는 문서로 옮기세요.',
-      ])
+      await say($, 'memory', {
+        detail: [
+          `⚠ 매번 실리는 문서가 커졌습니다: ${grown.join(', ')}.`,
+          '왜: 이 파일은 세션마다 통째로 실려 모든 요청에 비용이 붙습니다.',
+          '할 일: 끝난 일과 겹치는 줄을 지우고, 자세한 내용은 필요할 때 읽는 문서로 옮기세요.',
+        ],
+      })
     }
   }
 
-  // 감시 문서 상한
+  // 감시 문서 상한(자세히 보기에서만)
   if (cfg.watchDocs.length > 0) {
     const over = await overCap($, await expandWatch($))
     if (over.length > 0) {
-      await say($, 'docs', [
-        `⚠ 감시 문서가 상한을 넘었습니다: ${over.join(' / ')}.`,
-        '왜: 시작할 때 읽는 문서가 커지면 모든 세션의 시작 비용이 같이 늘어납니다.',
-        '할 일: 끝난 항목을 지우고, 자세한 값과 경과는 다른 기록으로 옮기세요.',
-      ])
+      await say($, 'docs', {
+        detail: [
+          `⚠ 감시 문서가 상한을 넘었습니다: ${over.join(' / ')}.`,
+          '왜: 시작할 때 읽는 문서가 커지면 모든 세션의 시작 비용이 같이 늘어납니다.',
+          '할 일: 끝난 항목을 지우고, 자세한 값과 경과는 다른 기록으로 옮기세요.',
+        ],
+      })
     }
   }
 }
@@ -625,11 +820,14 @@ async function idleDrop($: $, e: Submit): Promise<string | undefined> {
       ? '할 일: 새 작업이면 남길 것을 적고 /clear 하세요. 이어서 할 일이면 Tab으로 방금 말을 다시 넣어 보내세요(10분 동안은 다시 막지 않습니다).'
       : '할 일: 새 작업이면 남길 것을 적고 /clear 하세요.',
   ]
-  await say($, 'idle', lines)
+  const simple = cfg.idleBlock
+    ? '⚠ 오래 쉬었다 돌아와 이번 요청은 대화 전체를 다시 저장해 비쌉니다. 새 일이면 /clear 하세요. 이어서 할 일이면 Tab 을 눌러 방금 말을 다시 보내세요.'
+    : '⚠ 오래 쉬었다 돌아와 이번 요청은 대화 전체를 다시 저장해 비쌉니다. 새 일이면 /clear 하세요.'
+  await say($, 'idle', { simple, detail: lines })
   if (!cfg.idleBlock) return undefined
   S.idleBlockedAt = now
   offerAgain($, e.text)
-  return `${lines[0]} 자세한 내용은 입력창 위에 있습니다.`
+  return cfg.detail ? `${lines[0]} 자세한 내용은 입력창 위에 있습니다.` : '⚠ 오래 쉬었다 돌아와 한 번 멈췄습니다. 할 일은 입력창 위에 있습니다.'
 }
 
 /** 막은 말을 입력창 제안으로 돌려준다(Tab · 오른쪽 화살표로 받기). */
@@ -655,6 +853,31 @@ function noteRead(key: string, path: string, content: string): void {
   S.reads.set(key, fp)
 }
 
+/** 메인 대화가 읽은 파일: 이번 요청에 읽은 것 · 이 세션에 읽은 문서로 센다. */
+function noteMainRead(path: string, chars: number): void {
+  const name = slash(path).split('/').pop() ?? path
+  S.reqReads.push({ label: name, chars })
+  const key = slash(path).toLowerCase()
+  S.reqDocs.add(key)
+  S.docReads.set(key, { name, chars: (S.docReads.get(key)?.chars ?? 0) + chars })
+}
+
+function short(s: unknown, n = 24): string {
+  const t = String(s ?? '').split(/\r?\n/)[0]!.trim()
+  return t.length > n ? `${t.slice(0, n)}…` : t
+}
+
+/** 명령 출력 · 검색 결과가 대화에 넣은 글자 수와 이름. 그 밖의 도구는 세지 않는다(파일 읽기는 Read 훅이 센다). */
+export function outputOf(tool: string, input: Record<string, unknown>, result: unknown): { label: string; chars: number } | undefined {
+  const r = (typeof result === 'object' && result !== null ? result : {}) as Record<string, unknown>
+  const len = (v: unknown) => (typeof v === 'string' ? v.length : 0)
+  const names = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').join('\n').length : 0)
+  if (tool === 'Bash' || tool === 'PowerShell') return { label: `명령 ${short(input.command)}`, chars: len(r.stdout) + len(r.stderr) }
+  if (tool === 'Grep') return { label: `검색 ${short(input.pattern)}`, chars: typeof r.content === 'string' ? r.content.length : names(r.filenames) }
+  if (tool === 'Glob') return { label: `파일 찾기 ${short(input.pattern)}`, chars: names(r.filenames) }
+  return undefined
+}
+
 /** 커밋 때 감시 문서 상한(경고만). */
 async function commitCheck($: $, command: string): Promise<void> {
   const parsed = parseCommit(command)
@@ -670,11 +893,13 @@ async function commitCheck($: $, command: string): Promise<void> {
   const docs = (await expandWatch($)).filter(d => paths.some(p => samePath(d.abs, p)))
   const over = await overCap($, docs)
   if (over.length > 0) {
-    await say($, 'commit', [
-      `⚠ 커밋하는 감시 문서가 상한을 넘었습니다: ${over.join(' / ')}.`,
-      '왜: 이 문서는 세션을 시작할 때마다 읽혀서, 커질수록 모든 세션이 비싸집니다.',
-      '할 일: 끝난 항목을 지우고 다시 커밋하세요. 이번 커밋은 막지 않았습니다.',
-    ])
+    await say($, 'commit', {
+      detail: [
+        `⚠ 커밋하는 감시 문서가 상한을 넘었습니다: ${over.join(' / ')}.`,
+        '왜: 이 문서는 세션을 시작할 때마다 읽혀서, 커질수록 모든 세션이 비싸집니다.',
+        '할 일: 끝난 항목을 지우고 다시 커밋하세요. 이번 커밋은 막지 않았습니다.',
+      ],
+    })
   }
 }
 
@@ -702,7 +927,7 @@ export const register: Register = (on, options) => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
-  // 입력창 위: 주황 경고 줄들, 그 아래 흐린 요청당 토큰 두 줄
+  // 입력창 위: 경고 줄들(주황, 기준을 넘으면 빨강), 그 아래 흐린 요청당 토큰 줄
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const line = cfg.showStatus ? await read($, lineAtom) : null
     const warn = (await read($, warnAtom)) ?? []
@@ -711,9 +936,9 @@ export const register: Register = (on, options) => {
     const rows = line === null ? [] : line.split('\n')
     return (
       <Box flexDirection="column">
-        {warn.map((t, i) => (
-          <Text key={`w${i}`} color="claude">
-            {t}
+        {warn.map((w, i) => (
+          <Text key={`w${i}`} color={w.isRed ? 'error' : 'claude'}>
+            {w.text}
           </Text>
         ))}
         {rows.map((t, i) => (
@@ -725,11 +950,13 @@ export const register: Register = (on, options) => {
     )
   })
 
-  // 요청 하나의 시작: 호출 수 · 컨텍스트 합 · 다시 읽기를 새로 센다
+  // 요청 하나의 시작: 호출 수 · 컨텍스트 합 · 다시 읽기 · 읽은 것을 새로 센다
   on('turn.start', ($, e, next) => {
     if (e.agentId === undefined) {
       S.cur = { steps: 0, ctxSum: 0 }
       S.reread = { count: 0, chars: 0, files: [] }
+      S.reqReads = []
+      S.reqDocs = new Set()
     }
     return next(e)
   })
@@ -753,6 +980,7 @@ export const register: Register = (on, options) => {
     if (e.agentId === undefined && result.messages !== undefined) {
       S.compactions += 1
       S.longWarnedAt = 0
+      S.overWarnedAt = 0
       S.reads.clear() // 압축 뒤 다시 읽는 것은 낭비가 아니다
     }
     return result
@@ -775,7 +1003,8 @@ export const register: Register = (on, options) => {
     return drop === undefined ? next(e) : { drop }
   }).catch(($, e, next) => next(e))
 
-  // 커밋 때 감시 문서 상한(경고만)
+  // 커밋 때 감시 문서 상한(경고만), 그리고 많이 읽은 요청: 메인 대화가 받은 명령 출력 · 검색 결과의 글자 수.
+  // 실행은 막지 않는다. 실패는 안에서 알린다.
   on('tool.call', async ($, e, next) => {
     const tool = String(e.tool)
     if (cfg.watchDocs.length > 0 && (tool === 'Bash' || tool === 'PowerShell')) {
@@ -788,21 +1017,34 @@ export const register: Register = (on, options) => {
         }
       }
     }
-    return next(e)
+    const result = await next(e)
+    if (e.agentId === undefined && result.deny === undefined) {
+      try {
+        const got = outputOf(tool, e as unknown as Record<string, unknown>, (result as { result?: unknown }).result)
+        if (got !== undefined && got.chars > 0) S.reqReads.push(got)
+      } catch (err) {
+        logError($, 'bigread', err)
+      }
+    }
+    return result
   }).catch(($, e, next) => next(e))
 
   // 다시 읽기: 읽은 뒤 내용 지문을 견준다. 읽기는 막지 않는다(경고는 요청이 끝날 때).
   // .catch 로 next 를 다시 부르면 읽기가 두 번 돌므로, 실패는 안에서 알리고 결과를 그대로 넘긴다.
+  // 메인 대화가 읽은 파일은 많이 읽은 요청 · 세션마다 읽는 문서에도 센다.
   on('tool.call', { tool: 'Read' }, async ($, e, next) => {
     const result = await next(e)
-    if (!cfg.rereadWarn || result.deny !== undefined || result.isError) return result
+    if (result.deny !== undefined || result.isError) return result
     try {
       const out = (result as { result?: unknown }).result as { type?: unknown; file?: { content?: unknown } } | undefined
       const content = out?.type === 'text' ? out.file?.content : undefined
       if (typeof content === 'string') {
         const path = String(e.file_path)
-        const key = [e.agentId ?? '', slash(path), e.offset ?? '', e.limit ?? '', e.pages ?? ''].join('|')
-        noteRead(key, path, content)
+        if (cfg.rereadWarn) {
+          const key = [e.agentId ?? '', slash(path), e.offset ?? '', e.limit ?? '', e.pages ?? ''].join('|')
+          noteRead(key, path, content)
+        }
+        if (e.agentId === undefined) noteMainRead(path, content.length)
       }
     } catch (err) {
       logError($, 'reread', err)
