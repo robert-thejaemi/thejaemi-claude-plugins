@@ -1,0 +1,662 @@
+import type { EngineInterface, ModelUsage, PluginOptions, Register, TurnUsage } from 'claude-code'
+
+type $ = EngineInterface
+
+// ───────────── 고정 값 ─────────────
+
+/** 새 입력 1 기준 비용 가중치(가격표 비율). 가격이 바뀌면 여기를 고친다. */
+export const WEIGHTS = { input: 1, write5m: 1.25, write1h: 2, read: 0.1, output: 5 } as const
+
+const KEEP_REQUESTS = 50 // 보통값을 내는 최근 요청 수
+const KEEP_BASES = 20 // 시작 비용 보통값을 내는 최근 세션 수
+const MIN_SAMPLES_REQUEST = 10 // 이만큼 쌓이기 전에는 배수 경고를 하지 않는다
+const MIN_SAMPLES_BASE = 3
+const BASE_MIN_DELTA = 5_000 // 시작 비용이 이만큼은 늘어야 경고
+const MEM_MIN_DELTA = 500 // 메모리 파일이 이만큼은 늘어야 경고(토큰)
+const MEM_GROWTH = 0.2 // 그리고 20% 넘게
+const LONG_STEP = 50_000 // 긴 세션 경고 뒤 이만큼 더 커질 때마다 한 줄
+const IDLE_REBLOCK_MS = 10 * 60_000 // 한 번 멈춘 뒤 다시 막지 않는 시간
+
+// ───────────── 설정 ─────────────
+
+export type Cfg = {
+  banned: string[]
+  mcpBlock: boolean
+  autoCompactTarget: number
+  longSessionTokens: number
+  requestWarnRatio: number
+  requestFloor: number
+  idleBlock: boolean
+  idleMinTokens: number
+  oldSessionHours: number
+  startGrowthPct: number
+  watchDocs: string[]
+  docCapChars: number
+  docLineCapChars: number
+  showStatus: boolean
+}
+
+function num(o: PluginOptions, k: string, d: number): number {
+  const v = o[k]
+  return typeof v === 'number' && Number.isFinite(v) ? v : d
+}
+function bool(o: PluginOptions, k: string, d: boolean): boolean {
+  const v = o[k]
+  return typeof v === 'boolean' ? v : d
+}
+function text(o: PluginOptions, k: string): string {
+  const v = o[k]
+  return typeof v === 'string' ? v : Array.isArray(v) ? v.join(',') : ''
+}
+
+export function readCfg(o: PluginOptions): Cfg {
+  return {
+    banned: splitList(text(o, 'bannedMcp')).map(norm).filter(s => s.length > 0),
+    mcpBlock: text(o, 'mcpAction') === 'block',
+    autoCompactTarget: num(o, 'autoCompactTarget', 400_000),
+    longSessionTokens: num(o, 'longSessionTokens', 300_000),
+    requestWarnRatio: num(o, 'requestWarnRatio', 3),
+    requestFloor: num(o, 'requestFloor', 20_000),
+    idleBlock: bool(o, 'idleBlock', true),
+    idleMinTokens: num(o, 'idleMinTokens', 100_000),
+    oldSessionHours: num(o, 'oldSessionHours', 24),
+    startGrowthPct: num(o, 'startGrowthPct', 20),
+    watchDocs: splitList(text(o, 'watchDocs')),
+    docCapChars: num(o, 'docCapChars', 5_000),
+    docLineCapChars: num(o, 'docLineCapChars', 300),
+    showStatus: bool(o, 'showStatus', true),
+  }
+}
+
+// ───────────── 계산 (시험 대상) ─────────────
+
+/** 호출 한 번에 실린 컨텍스트: 새 입력 + 캐시 쓰기 + 캐시 읽기. */
+export function contextOf(u: ModelUsage): number {
+  return u.input_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens
+}
+
+/** 새 입력으로 환산한 비용. 캐시 쓰기의 수명을 모르면 5분으로 본다. */
+export function weighted(u: TurnUsage): number {
+  const write1h = u.ephemeral_1h_input_tokens ?? 0
+  const write5m = Math.max(0, u.cache_creation_input_tokens - write1h)
+  return (
+    u.input_tokens * WEIGHTS.input +
+    write5m * WEIGHTS.write5m +
+    write1h * WEIGHTS.write1h +
+    u.cache_read_input_tokens * WEIGHTS.read +
+    u.output_tokens * WEIGHTS.output
+  )
+}
+
+export function median(xs: readonly number[]): number | undefined {
+  if (xs.length === 0) return undefined
+  const s = [...xs].sort((a, b) => a - b)
+  const m = Math.floor(s.length / 2)
+  return s.length % 2 === 1 ? s[m]! : (s[m - 1]! + s[m]!) / 2
+}
+
+export function fmt(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`
+  if (n >= 10_000) return `${Math.round(n / 1000)}k`
+  if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`
+  return String(Math.round(n))
+}
+
+export function norm(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]/g, '')
+}
+
+export function isBanned(server: string, banned: readonly string[]): boolean {
+  const n = norm(server)
+  return banned.some(b => b.length > 0 && n.includes(b))
+}
+
+export function splitList(s: string): string[] {
+  return s
+    .split(',')
+    .map(x => x.trim())
+    .filter(x => x.length > 0)
+}
+
+export function globToRegExp(name: string): RegExp {
+  const esc = name.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')
+  return new RegExp(`^${esc}$`, 'i')
+}
+
+/** 셸 명령이 git commit 인지, `--` 뒤에 적은 경로가 무엇인지. */
+export function parseCommit(command: string): { isCommit: boolean; paths: string[] } {
+  const m = /\bgit\b(?:\s+-[cC]\s+(?:"[^"]*"|'[^']*'|\S+))*\s+commit\b/.exec(command)
+  if (!m) return { isCommit: false, paths: [] }
+  const rest = command.slice(m.index + m[0].length)
+  const dd = /(?:^|\s)--\s+([^\n;&|]+)/.exec(rest)
+  if (!dd) return { isCommit: true, paths: [] }
+  const paths: string[] = []
+  const tok = /"([^"]*)"|'([^']*)'|(\S+)/g
+  for (let t = tok.exec(dd[1]!); t !== null; t = tok.exec(dd[1]!)) {
+    const p = t[1] ?? t[2] ?? t[3] ?? ''
+    if (p.length > 0) paths.push(p)
+  }
+  return { isCommit: true, paths }
+}
+
+function slash(p: string): string {
+  return p.replace(/\\/g, '/')
+}
+
+/** 커밋 경로(상대)가 문서 절대 경로의 끝과 맞는지. */
+export function samePath(abs: string, rel: string): boolean {
+  const a = slash(abs).toLowerCase()
+  const r = slash(rel)
+    .replace(/^(\.\.?\/)+/, '')
+    .toLowerCase()
+  return r.length > 0 && (a === r || a.endsWith(`/${r}`))
+}
+
+export type DocMeasure = { chars: number; longLines: number; longest: number }
+
+export function measureDoc(body: string, lineCap: number): DocMeasure {
+  const lines = body.split(/\r?\n/)
+  let longLines = 0
+  let longest = 0
+  for (const l of lines) {
+    const n = [...l].length
+    if (n > longest) longest = n
+    if (lineCap > 0 && n > lineCap) longLines += 1
+  }
+  return { chars: [...body.replace(/\r\n/g, '\n')].length, longLines, longest }
+}
+
+/** 요청이 비싼 까닭에 맞춘 할 일. */
+export function adviceFor(steps: number, avgCtx: number, subShare: number): string {
+  if (subShare >= 0.5) return '서브에이전트가 절반 넘게 썼습니다. 꼭 필요한 일만 맡기고, 판독 · 조사는 범위를 좁혀 주세요.'
+  if (avgCtx >= 200_000) return '세션이 길어 호출마다 비쌉니다. 남길 것을 적고 /clear 하거나 새 세션으로 넘어가세요.'
+  if (steps >= 15) return '도구를 많이 불렀습니다. 같은 파일을 다시 읽거나 같은 명령을 되풀이하지 않았는지 보세요.'
+  return '큰 파일 · 긴 명령 출력 · 여러 장의 그림을 한꺼번에 읽지 않았는지 보세요.'
+}
+
+// ───────────── 프로젝트 기록 ($.store) ─────────────
+
+type ProjectStats = { reqs: number[]; bases: number[]; mem: Record<string, number> }
+
+function asStats(v: unknown): ProjectStats {
+  const o = (typeof v === 'object' && v !== null ? v : {}) as Partial<ProjectStats>
+  const nums = (x: unknown) => (Array.isArray(x) ? x.filter((n): n is number => typeof n === 'number') : [])
+  const mem: Record<string, number> = {}
+  if (typeof o.mem === 'object' && o.mem !== null) {
+    for (const [k, n] of Object.entries(o.mem)) if (typeof n === 'number') mem[k] = n
+  }
+  return { reqs: nums(o.reqs), bases: nums(o.bases), mem }
+}
+
+// ───────────── 모듈 ─────────────
+
+// 설정은 register 가 채운다. 세션 상태는 모듈이 다시 읽히면 처음부터 센다.
+let cfg: Cfg = readCfg({})
+
+type Session = {
+  projectKey: string
+  isFresh: boolean // 새로 시작한 세션(이어 쓰기 아님)
+  firstTurnDone: boolean
+  firstStepCtx: number | undefined
+  lastCtx: number
+  lastResponseAt: number
+  compactWindow: number | undefined
+  compactions: number
+  longWarnedAt: number
+  idleBlockedAt: number
+  noUsage: number
+  formatWarned: boolean
+  detailed: Set<string>
+  seenServers: Set<string>
+  blockedServers: Set<string>
+  cur: { steps: number; ctxSum: number }
+  sub: { cost: number; count: number }
+}
+
+function newSession(): Session {
+  return {
+    projectKey: '',
+    isFresh: true,
+    firstTurnDone: false,
+    firstStepCtx: undefined,
+    lastCtx: 0,
+    lastResponseAt: 0,
+    compactWindow: undefined,
+    compactions: 0,
+    longWarnedAt: 0,
+    idleBlockedAt: 0,
+    noUsage: 0,
+    formatWarned: false,
+    detailed: new Set(),
+    seenServers: new Set(),
+    blockedServers: new Set(),
+    cur: { steps: 0, ctxSum: 0 },
+    sub: { cost: 0, count: 0 },
+  }
+}
+
+let S: Session = newSession()
+
+function errMsg(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+/** 실패해도 작업은 막지 않고, 숨기지도 않는다. */
+function logError($: $, where: string, err: unknown): void {
+  $.ui.log(`token-guard 오류 (${where}): ${errMsg(err)} · 작업은 그대로 진행됩니다. 되풀이되면 플러그인을 갱신해 주세요.`)
+}
+
+/** 경고는 사용자 화면에만 남긴다(모델에 가지 않음). 같은 종류는 두 번째부터 첫 줄만. */
+function say($: $, kind: string, lines: readonly string[]): void {
+  if (S.detailed.has(kind)) {
+    $.ui.log(lines[0]!)
+    return
+  }
+  S.detailed.add(kind)
+  $.ui.log(lines.join('\n'))
+}
+
+async function statsKey($: $): Promise<string> {
+  if (S.projectKey === '') S.projectKey = slash(await $.session.root())
+  return `p:${S.projectKey}`
+}
+
+async function loadStats($: $): Promise<ProjectStats> {
+  return asStats(await $.store.get(await statsKey($)))
+}
+
+async function saveStats($: $, stats: ProjectStats): Promise<void> {
+  await $.store.set(await statsKey($), stats)
+}
+
+/** 감시 문서 패턴을 실제 파일로 펼친다. */
+async function expandWatch($: $): Promise<{ abs: string; rel: string }[]> {
+  const root = slash(await $.session.root())
+  const out: { abs: string; rel: string }[] = []
+  for (const pattern of cfg.watchDocs) {
+    const p = slash(pattern).replace(/^\.\//, '')
+    const cut = p.lastIndexOf('/')
+    const dirRel = cut >= 0 ? p.slice(0, cut) : ''
+    const name = cut >= 0 ? p.slice(cut + 1) : p
+    const dir = dirRel === '' ? root : `${root}/${dirRel}`
+    if (!/[*?]/.test(name)) {
+      if (await $.fs.exists(`${dir}/${name}`)) out.push({ abs: `${dir}/${name}`, rel: p })
+      continue
+    }
+    if (!(await $.fs.exists(dir))) continue
+    const re = globToRegExp(name)
+    for (const entry of await $.fs.list(dir)) {
+      if (entry.kind === 'file' && re.test(entry.name)) {
+        out.push({ abs: `${dir}/${entry.name}`, rel: dirRel === '' ? entry.name : `${dirRel}/${entry.name}` })
+      }
+    }
+  }
+  return out
+}
+
+/** 상한을 넘은 감시 문서의 설명 줄. */
+async function overCap($: $, docs: readonly { abs: string; rel: string }[]): Promise<string[]> {
+  const found: string[] = []
+  for (const d of docs) {
+    const m = measureDoc(await $.fs.read(d.abs), cfg.docLineCapChars)
+    const parts: string[] = []
+    if (m.chars > cfg.docCapChars) parts.push(`${m.chars.toLocaleString()}자(상한 ${cfg.docCapChars.toLocaleString()})`)
+    if (m.longLines > 0) parts.push(`${cfg.docLineCapChars}자 넘는 줄 ${m.longLines}개(가장 긴 줄 ${m.longest}자)`)
+    if (parts.length > 0) found.push(`${d.rel} ${parts.join(', ')}`)
+  }
+  return found
+}
+
+type StartInfo = {
+  source: string
+  seconds_since_last_response?: number
+  context_tokens?: number
+  estimated_cache_write_usd?: number
+}
+
+/** 세션 시작 · 이어 쓰기. */
+async function onSessionStart($: $, e: StartInfo): Promise<void> {
+  if (e.source === 'compact') return
+  S = newSession()
+  $.ui.status(undefined)
+  S.isFresh = e.source === 'startup' || e.source === 'clear'
+  const away = e.seconds_since_last_response
+  if ((e.source === 'resume' || e.source === 'fork') && away !== undefined) {
+    S.lastResponseAt = (await $.clock.now()) - away * 1000
+    S.lastCtx = e.context_tokens ?? 0
+    const hours = away / 3600
+    if (hours >= cfg.oldSessionHours) {
+      const days = Math.floor(hours / 24)
+      const when = days > 0 ? `${days}일 ${Math.round(hours - days * 24)}시간` : `${Math.round(hours)}시간`
+      const usd = e.estimated_cache_write_usd !== undefined ? `(약 $${e.estimated_cache_write_usd.toFixed(2)}, 추정)` : ''
+      say($, 'old', [
+        `⚠ 오래된 세션을 이어 씁니다: 마지막 응답 뒤 ${when}, 컨텍스트 ${fmt(S.lastCtx)}.`,
+        `왜: 그사이 바뀐 파일과 결정을 Claude는 옛것으로 알고 있습니다. 첫 요청은 캐시가 지나서 ${fmt(S.lastCtx)}를 처음부터 다시 저장합니다${usd}.`,
+        '할 일: 이어서 할 일이 아니면 새 세션으로 시작하세요. 이어서 한다면 바뀐 파일을 다시 읽게 하세요.',
+      ])
+    }
+  }
+}
+
+type TurnEnd = { agentId?: string; usage?: TurnUsage; reason: string }
+
+/** 요청 하나의 끝: 요청당 토큰 · 긴 세션 · 첫 요청 뒤 점검. */
+async function onTurnComplete($: $, e: TurnEnd): Promise<void> {
+  if (e.agentId !== undefined) {
+    if (e.usage) {
+      S.sub.cost += weighted(e.usage)
+      S.sub.count += 1
+    }
+    return
+  }
+  S.lastResponseAt = await $.clock.now()
+  if (!e.usage) {
+    if (e.reason === 'answer') S.noUsage += 1
+    if (S.noUsage >= 2 && !S.formatWarned) {
+      S.formatWarned = true
+      $.ui.log(
+        '⚠ token-guard: 이번 요청의 사용량을 읽지 못했습니다. Claude Code 업데이트로 형식이 바뀌었을 수 있습니다. 숫자가 빠진 것이지 0이 아닙니다. 플러그인을 갱신해 주세요.',
+      )
+    }
+    return
+  }
+  S.noUsage = 0
+
+  const stats = await loadStats($)
+  const sub = S.sub
+  S.sub = { cost: 0, count: 0 }
+  const total = weighted(e.usage) + sub.cost
+  const steps = Math.max(S.cur.steps, 1)
+  const avgCtx = S.cur.ctxSum / steps
+  const med = stats.reqs.length >= MIN_SAMPLES_REQUEST ? median(stats.reqs) : undefined
+  const ratio = med !== undefined && med > 0 ? total / med : undefined
+
+  if (cfg.showStatus) {
+    const head = ratio !== undefined ? `이번 요청 ${fmt(total)} (보통 ${fmt(med!)}의 ${ratio.toFixed(1)}배)` : `이번 요청 ${fmt(total)}`
+    const parts = [head, `호출 ${S.cur.steps}번 × 평균 ${fmt(avgCtx)}`]
+    if (sub.count > 0) parts.push(`서브에이전트 ${sub.count}개 ${fmt(sub.cost)}`)
+    parts.push(`컨텍스트 ${fmt(S.lastCtx)}`)
+    $.ui.status(`토큰 · ${parts.join(' · ')}`)
+  }
+
+  if (ratio !== undefined && ratio >= cfg.requestWarnRatio && total >= cfg.requestFloor) {
+    const subText = sub.count > 0 ? `, 서브에이전트 ${sub.count}개가 ${fmt(sub.cost)}` : ''
+    say($, 'spike', [
+      `⚠ 이번 요청이 이 프로젝트 보통의 ${ratio.toFixed(1)}배입니다 (${fmt(total)}, 보통 ${fmt(med!)}).`,
+      `왜: 요청 하나의 비용은 대략 '호출 수 × 컨텍스트 크기'입니다. 이번은 호출 ${S.cur.steps}번 × 평균 ${fmt(avgCtx)}${subText}.`,
+      `할 일: ${adviceFor(S.cur.steps, avgCtx, total > 0 ? sub.cost / total : 0)}`,
+    ])
+  }
+  stats.reqs = [...stats.reqs, total].slice(-KEEP_REQUESTS)
+
+  if (!S.firstTurnDone) {
+    S.firstTurnDone = true
+    await firstTurnChecks($, stats)
+  }
+
+  const limit = Math.min(cfg.longSessionTokens, S.compactWindow !== undefined ? S.compactWindow * 0.75 : Infinity)
+  if (S.lastCtx >= limit && (S.longWarnedAt === 0 || S.lastCtx >= S.longWarnedAt + LONG_STEP)) {
+    S.longWarnedAt = S.lastCtx
+    const first = S.firstStepCtx
+    const times = first !== undefined && first > 0 ? ` 지금 호출 한 번이 이 세션 첫 호출의 ${(S.lastCtx / first).toFixed(1)}배입니다.` : ''
+    say($, 'long', [
+      `⚠ 긴 세션: 컨텍스트 ${fmt(S.lastCtx)}${S.compactions > 0 ? `, 압축 ${S.compactions}번` : ''}.`,
+      `왜: 요청마다 대화 전체를 다시 보냅니다.${times} 압축하면 세부가 빠져 문서를 다시 읽게 됩니다.`,
+      '할 일: 이 작업이 끝났으면 남길 것을 적고 /clear 하거나 새 세션으로 시작하세요.',
+    ])
+  }
+
+  await saveStats($, stats)
+}
+
+/** 첫 요청이 끝난 뒤 한 번: 자동 압축 · 금지 MCP · 시작 비용 · 문서 크기. */
+async function firstTurnChecks($: $, stats: ProjectStats): Promise<void> {
+  const usage = await $.session.usage({ breakdown: 'summary' })
+  const window = usage.context.window
+  const bd = usage.context.breakdown
+
+  if (bd) {
+    S.compactWindow = bd.isAutoCompactEnabled ? bd.rawMaxTokens : undefined
+
+    // 자동 압축 기준
+    const target = cfg.autoCompactTarget
+    if (window > target) {
+      const fix =
+        bd.autocompactSource === 'env'
+          ? `환경 변수 CLAUDE_CODE_AUTO_COMPACT_WINDOW 를 ${target}으로 바꾸거나 지우세요.`
+          : `/autocompact ${fmt(target)} 를 입력하면 이 모델에 저장됩니다.`
+      if (!bd.isAutoCompactEnabled) {
+        say($, 'autocompact', [
+          `⚠ 자동 압축이 꺼져 있습니다 (모델 창 ${fmt(window)}, 기준 ${fmt(target)}).`,
+          '왜: 압축 없이 컨텍스트가 창 끝까지 커지면 호출 한 번이 그만큼 비싸집니다.',
+          `할 일: ${fix}`,
+        ])
+      } else if (bd.rawMaxTokens !== target) {
+        const why =
+          bd.rawMaxTokens > target
+            ? '왜: 창이 크면 압축 전까지 컨텍스트가 커져서, 호출 한 번이 그만큼 비싸집니다.'
+            : '왜: 창이 작으면 압축이 잦아 세부가 빠지고, 문서를 다시 읽느라 또 씁니다.'
+        say($, 'autocompact', [
+          `⚠ 자동 압축 창이 ${fmt(bd.rawMaxTokens)}입니다 (기준 ${fmt(target)}, 정한 곳: ${bd.autocompactSource}).`,
+          why,
+          `할 일: ${fix}`,
+        ])
+      }
+    }
+
+    // 금지 MCP (목록이 있을 때만)
+    if (cfg.banned.length > 0) {
+      const servers = new Map<string, number>()
+      for (const t of bd.mcpTools) servers.set(t.serverName, (servers.get(t.serverName) ?? 0) + t.tokens)
+      for (const s of S.seenServers) if (!servers.has(s)) servers.set(s, 0)
+      const hits = [...servers].filter(([s]) => isBanned(s, cfg.banned) && !S.blockedServers.has(s))
+      if (hits.length > 0) {
+        say($, 'mcp', [
+          `⚠ 금지 MCP가 켜져 있습니다: ${hits.map(([s, t]) => (t > 0 ? `${s}(${fmt(t)})` : s)).join(', ')}.`,
+          '왜: 켜진 MCP의 도구 설명은, 필요할 때 읽는 방식이어도 이름 목록이 요청마다 실립니다.',
+          '할 일: /mcp 에서 끄세요. 설정의 금지 MCP 처리를 block 으로 바꾸면 다음 세션부터 연결을 막습니다.',
+        ])
+      }
+    }
+
+    // 시작 비용: 새 세션의 첫 호출에 실린 양
+    const base = S.firstStepCtx
+    if (S.isFresh && base !== undefined) {
+      const medBase = stats.bases.length >= MIN_SAMPLES_BASE ? median(stats.bases) : undefined
+      if (medBase !== undefined && base >= medBase * (1 + cfg.startGrowthPct / 100) && base - medBase >= BASE_MIN_DELTA) {
+        const top = bd.categories
+          .filter(c => c.kind === 'used' && c.id !== 'messages')
+          .sort((a, b) => b.tokens - a.tokens)
+          .slice(0, 3)
+          .map(c => `${c.name} ${fmt(c.tokens)}`)
+          .join(', ')
+        say($, 'base', [
+          `⚠ 시작 비용이 늘었습니다: 매번 실리는 양 ${fmt(base)} (이 프로젝트 보통 ${fmt(medBase)}, +${Math.round((base / medBase - 1) * 100)}%).`,
+          `왜: 시스템 프롬프트 · CLAUDE.md · 메모리 · 스킬 목록 · MCP 도구는 요청마다 다시 실립니다. 큰 것: ${top}.`,
+          '할 일: 커진 문서를 줄이거나, 안 쓰는 플러그인 · MCP를 끄세요.',
+        ])
+      }
+      stats.bases = [...stats.bases, base].slice(-KEEP_BASES)
+    }
+
+    // 매번 실리는 문서(CLAUDE.md · 메모리)가 커졌는지
+    const grown: string[] = []
+    for (const f of bd.memoryFiles) {
+      const prev = stats.mem[f.path]
+      if (prev !== undefined && f.tokens - prev >= MEM_MIN_DELTA && f.tokens >= prev * (1 + MEM_GROWTH)) {
+        grown.push(`${f.path} ${fmt(prev)} → ${fmt(f.tokens)} 토큰`)
+      }
+      stats.mem[f.path] = f.tokens
+    }
+    if (grown.length > 0) {
+      say($, 'memory', [
+        `⚠ 매번 실리는 문서가 커졌습니다: ${grown.join(', ')}.`,
+        '왜: 이 파일은 세션마다 통째로 실려 모든 요청에 비용이 붙습니다.',
+        '할 일: 끝난 일과 겹치는 줄을 지우고, 자세한 내용은 필요할 때 읽는 문서로 옮기세요.',
+      ])
+    }
+  }
+
+  // 감시 문서 상한
+  if (cfg.watchDocs.length > 0) {
+    const over = await overCap($, await expandWatch($))
+    if (over.length > 0) {
+      say($, 'docs', [
+        `⚠ 감시 문서가 상한을 넘었습니다: ${over.join(' / ')}.`,
+        '왜: 시작할 때 읽는 문서가 커지면 모든 세션의 시작 비용이 같이 늘어납니다.',
+        '할 일: 끝난 항목을 지우고, 자세한 값과 경과는 다른 기록으로 옮기세요.',
+      ])
+    }
+  }
+}
+
+type Submit = { text: string; command?: unknown; isMeta?: true; turnId?: string; origin: { kind: string } }
+
+/** 쉬었다 돌아옴: 멈출 까닭(보일 글)을 돌려준다. 멈추지 않으면 undefined. */
+async function idleDrop($: $, e: Submit): Promise<string | undefined> {
+  if (e.command !== undefined || e.isMeta === true || e.turnId !== undefined || e.origin.kind !== 'composer') return undefined
+  const usage = await $.session.usage()
+  const cache = usage.promptCache
+  if (cache === undefined || cache.isWarm) return undefined
+  const tokens = cache.recacheTokens ?? usage.context.tokens ?? S.lastCtx
+  if (tokens < cfg.idleMinTokens) return undefined
+  const now = await $.clock.now()
+  if (S.idleBlockedAt > 0 && now - S.idleBlockedAt < IDLE_REBLOCK_MS) return undefined
+
+  const mins = S.lastResponseAt > 0 ? Math.round((now - S.lastResponseAt) / 60_000) : undefined
+  const write = cache.ttl === '1h' ? WEIGHTS.write1h : WEIGHTS.write5m
+  const lines = [
+    `⚠ 쉬었다 돌아왔습니다: ${mins !== undefined ? `마지막 응답 뒤 ${mins}분, ` : ''}컨텍스트 ${fmt(tokens)}.`,
+    `왜: 캐시(${cache.ttl === '1h' ? '1시간' : '5분'})가 지나서, 이번 요청은 ${fmt(tokens)}를 처음부터 다시 저장합니다. 캐시를 읽을 때보다 약 ${Math.round(write / WEIGHTS.read)}배 비쌉니다.`,
+    cfg.idleBlock
+      ? '할 일: 새 작업이면 남길 것을 적고 /clear 하세요. 이어서 할 일이면 Tab으로 방금 말을 다시 넣어 보내세요(10분 동안은 다시 막지 않습니다).'
+      : '할 일: 새 작업이면 남길 것을 적고 /clear 하세요.',
+  ]
+  if (!cfg.idleBlock) {
+    say($, 'idle', lines)
+    return undefined
+  }
+  S.idleBlockedAt = now
+  offerAgain($, e.text)
+  return lines.join('\n')
+}
+
+/** 막은 말을 입력창 제안으로 돌려준다(Tab · 오른쪽 화살표로 받기). */
+function offerAgain($: $, said: string): void {
+  let tries = 0
+  const attempt = async () => {
+    tries += 1
+    const { isShown } = await $.prompt.suggest({ text: said })
+    if (!isShown && tries < 8) $.clock.after(400, attempt)
+  }
+  $.clock.after(200, attempt)
+}
+
+/** 커밋 때 감시 문서 상한(경고만). */
+async function commitCheck($: $, command: string): Promise<void> {
+  const parsed = parseCommit(command)
+  if (!parsed.isCommit) return
+  let paths = parsed.paths
+  if (paths.length === 0) {
+    const run = await $.process.run(['git', '-c', 'core.quotePath=false', 'diff', '--cached', '--name-only'], {
+      cwd: await $.session.root(),
+      timeoutMs: 5_000,
+    })
+    paths = run.stdout.split(/\r?\n/).filter(p => p.length > 0)
+  }
+  const docs = (await expandWatch($)).filter(d => paths.some(p => samePath(d.abs, p)))
+  const over = await overCap($, docs)
+  if (over.length > 0) {
+    say($, 'commit', [
+      `⚠ 커밋하는 감시 문서가 상한을 넘었습니다: ${over.join(' / ')}.`,
+      '왜: 이 문서는 세션을 시작할 때마다 읽혀서, 커질수록 모든 세션이 비싸집니다.',
+      '할 일: 끝난 항목을 지우고 다시 커밋하세요. 이번 커밋은 막지 않았습니다.',
+    ])
+  }
+}
+
+export const register: Register = (on, options) => {
+  cfg = readCfg(options)
+
+  on('classic.SessionStart', async ($, e, next) => {
+    const result = await next(e)
+    try {
+      await onSessionStart($, e)
+    } catch (err) {
+      logError($, 'SessionStart', err)
+    }
+    return result
+  }).catch(($, e, next) => next(e))
+
+  // 금지 MCP: 막기를 고른 경우 연결 전에 막는다
+  on('mcp.connect', async ($, e, next) => {
+    S.seenServers.add(e.server)
+    if (cfg.mcpBlock && isBanned(e.server, cfg.banned)) {
+      S.blockedServers.add(e.server)
+      $.ui.log(`token-guard: 금지 MCP라 연결하지 않았습니다 (${e.server}). 풀려면 설정의 금지 MCP 처리를 warn 으로 바꾸세요.`)
+      return { value: { isConnected: false as const, reason: 'policy' as const, message: `token-guard: 금지 MCP (${e.server})` } }
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // 요청 하나의 시작: 호출 수와 컨텍스트 합을 새로 센다
+  on('turn.start', ($, e, next) => {
+    if (e.agentId === undefined) S.cur = { steps: 0, ctxSum: 0 }
+    return next(e)
+  })
+
+  // 호출 하나: 그때 실린 컨텍스트
+  on('turn.step', async function* ($, e, next) {
+    const result = yield* next(e)
+    if (e.agentId === undefined && result.usage) {
+      const c = contextOf(result.usage)
+      S.cur.steps += 1
+      S.cur.ctxSum += c
+      S.lastCtx = c
+      if (S.firstStepCtx === undefined && S.isFresh) S.firstStepCtx = c
+    }
+    return result
+  })
+
+  // 압축 횟수
+  on('session.compact', async ($, e, next) => {
+    const result = await next(e)
+    if (e.agentId === undefined && result.messages !== undefined) {
+      S.compactions += 1
+      S.longWarnedAt = 0
+    }
+    return result
+  }).catch(($, e, next) => next(e))
+
+  on('turn.complete', async ($, e, next) => {
+    const result = await next(e)
+    try {
+      await onTurnComplete($, e)
+    } catch (err) {
+      logError($, 'turn.complete', err)
+    }
+    return result
+  })
+
+  // 쉬었다 돌아옴: 캐시가 지난 큰 세션의 첫 요청을 한 번 멈춘다. 검사가 실패하면 그대로 보낸다.
+  on('prompt.submit', async ($, e, next) => {
+    const drop = await idleDrop($, e)
+    return drop === undefined ? next(e) : { drop }
+  }).catch(($, e, next) => next(e))
+
+  // 커밋 때 감시 문서 상한(경고만)
+  on('tool.call', async ($, e, next) => {
+    const tool = String(e.tool)
+    if (cfg.watchDocs.length > 0 && (tool === 'Bash' || tool === 'PowerShell')) {
+      const command = (e as unknown as { command?: unknown }).command
+      if (typeof command === 'string') {
+        try {
+          await commitCheck($, command)
+        } catch (err) {
+          logError($, 'commit', err)
+        }
+      }
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+}

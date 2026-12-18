@@ -1,0 +1,101 @@
+import { expect, test } from 'claude-code/testing'
+
+import {
+  adviceFor,
+  fmt,
+  isBanned,
+  measureDoc,
+  median,
+  norm,
+  parseCommit,
+  readCfg,
+  samePath,
+  weighted,
+} from '../hooks/register.ts'
+
+test('환산 비용: 캐시 읽기는 0.1, 1시간 캐시 쓰기는 2, 출력은 5', () => {
+  const cost = weighted({
+    input_tokens: 100,
+    output_tokens: 10,
+    cache_read_input_tokens: 1000,
+    cache_creation_input_tokens: 300,
+    ephemeral_5m_input_tokens: 100,
+    ephemeral_1h_input_tokens: 200,
+    model: 'm',
+  })
+  // 100 + 100*1.25 + 200*2 + 1000*0.1 + 10*5
+  expect(cost).toBe(100 + 125 + 400 + 100 + 50)
+})
+
+test('환산 비용: 캐시 수명을 모르면 5분으로 본다', () => {
+  const cost = weighted({
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 400,
+    model: 'm',
+  })
+  expect(cost).toBe(500)
+})
+
+test('중앙값', () => {
+  expect(median([])).toBe(undefined)
+  expect(median([5, 1, 3])).toBe(3)
+  expect(median([4, 1, 3, 2])).toBe(2.5)
+})
+
+test('숫자 줄임', () => {
+  expect(fmt(950)).toBe('950')
+  expect(fmt(1_500)).toBe('1.5k')
+  expect(fmt(42_400)).toBe('42k')
+  expect(fmt(400_000)).toBe('400k')
+  expect(fmt(1_000_000)).toBe('1M')
+})
+
+test('금지 MCP: 이름 일부, 대소문자 · 기호 무시', () => {
+  const banned = ['gmail', 'higgsfield'].map(norm)
+  expect(isBanned('claude.ai Gmail', banned)).toBe(true)
+  expect(isBanned('claude_ai_Higgsfield', banned)).toBe(true)
+  expect(isBanned('context7', banned)).toBe(false)
+  expect(isBanned('anything', [])).toBe(false)
+})
+
+test('git commit 경로 읽기', () => {
+  expect(parseCommit('git status').isCommit).toBe(false)
+  expect(parseCommit('git commit -m "x"')).toEqual({ isCommit: true, paths: [] })
+  expect(parseCommit('git commit -m "a -b" -- HandOff_UI.md "Art/Decisions UI.md"')).toEqual({
+    isCommit: true,
+    paths: ['HandOff_UI.md', 'Art/Decisions UI.md'],
+  })
+  expect(parseCommit('git -C "/d/Git/x" commit -F msg.txt -- a.md && git log -1').paths).toEqual(['a.md'])
+  expect(parseCommit("git commit -m \"$(cat <<'EOF'\n제목\nEOF\n)\" -- docs/a.md").paths).toEqual(['docs/a.md'])
+})
+
+test('커밋 경로와 문서 경로 맞추기', () => {
+  expect(samePath('D:/Git/P/Art/HandOff_UI.md', 'HandOff_UI.md')).toBe(true)
+  expect(samePath('D:/Git/P/Art/HandOff_UI.md', './Art/HandOff_UI.md')).toBe(true)
+  expect(samePath('D:\\Git\\P\\Art\\HandOff_UI.md', 'art/handoff_ui.md')).toBe(true)
+  expect(samePath('D:/Git/P/Art/HandOff_UI.md', 'UI.md')).toBe(false)
+})
+
+test('문서 재기: 글자 수와 긴 줄', () => {
+  const m = measureDoc(`가나다\r\n${'라'.repeat(301)}\n짧음`, 300)
+  expect(m.longLines).toBe(1)
+  expect(m.longest).toBe(301)
+  expect(m.chars).toBe(3 + 1 + 301 + 1 + 2)
+})
+
+test('할 일은 까닭에 맞춘다', () => {
+  expect(adviceFor(3, 50_000, 0.6)).toContain('서브에이전트')
+  expect(adviceFor(3, 250_000, 0)).toContain('/clear')
+  expect(adviceFor(20, 50_000, 0)).toContain('같은 파일')
+})
+
+test('설정 기본값', () => {
+  const cfg = readCfg({})
+  expect(cfg.autoCompactTarget).toBe(400_000)
+  expect(cfg.longSessionTokens).toBe(300_000)
+  expect(cfg.banned).toEqual([])
+  expect(cfg.mcpBlock).toBe(false)
+  expect(readCfg({ mcpAction: 'block', bannedMcp: ' Gmail , ' }).banned).toEqual(['gmail'])
+})

@@ -1,0 +1,12 @@
+{
+  "name": "thejaemi-claude-plugins",
+  "owner": { "name": "robert-thejaemi" },
+  "description": "팀이 함께 쓰는 Claude Code 플러그인 모음",
+  "plugins": [
+    {
+      "name": "token-guard",
+      "source": "./plugins/token-guard",
+      "description": "토큰이 새는 곳을 재서 사용자에게만 알린다: 요청당 토큰, 긴 · 쉬었다 돌아온 · 오래된 세션, 시작 비용과 문서 크기, 자동 압축 기준, 금지 MCP"
+    }
+  ]
+}
