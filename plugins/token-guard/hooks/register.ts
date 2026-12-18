@@ -195,7 +195,7 @@ let cfg: Cfg = readCfg({})
 
 type Session = {
   projectKey: string
-  isFresh: boolean // 새로 시작한 세션(이어 쓰기 아님)
+  isFresh: boolean // 시작 이벤트를 받은 새 세션(이어 쓰기 · 도중에 켜진 플러그인은 아님)
   firstTurnDone: boolean
   firstStepCtx: number | undefined
   lastCtx: number
@@ -216,7 +216,7 @@ type Session = {
 function newSession(): Session {
   return {
     projectKey: '',
-    isFresh: true,
+    isFresh: false,
     firstTurnDone: false,
     firstStepCtx: undefined,
     lastCtx: 0,
