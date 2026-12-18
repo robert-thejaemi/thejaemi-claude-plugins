@@ -38,7 +38,7 @@ Claude Code 안에서 바로 도는 함수 훅(모드)이라 Node나 Python이 �
 
 ## 설정
 
-`/config` 의 token-guard 항목에서 바꾼다(설치 때 설정 화면에서도 바꿀 수 있다).
+Claude Code 입력창에서 `/plugin configure token-guard@thejaemi-claude-plugins` 로 바꾼다. 셸에서 설치할 때는 `--config 키=값` 으로 줄 수 있다. 바꾸지 않은 항목은 아래 기본값을 쓴다.
 
 | 항목 | 기본값 | 뜻 |
 |---|---|---|
