@@ -1,6 +1,6 @@
 {
   "name": "token-guard",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "author": { "name": "robert-thejaemi" },
   "repository": "https://github.com/robert-thejaemi/thejaemi-claude-plugins",
   "types": "./types/index.d.ts",

@@ -112,10 +112,11 @@ test('바뀌지 않은 파일을 같은 범위로 다시 읽으면 요청이 끝
   await $.tool.call({ tool: 'Read', file_path: '/p/a.md' })
   await $.tool.call({ tool: 'Read', file_path: '/p/a.md' })
   await $.turn.complete(END)
-  expect(logs.filter(l => l.includes('다시 읽었습니다')).length).toBe(1)
-  expect(logs.find(l => l.includes('다시 읽었습니다'))).toContain('a.md (1번')
+  expect(logs).toEqual([]) // 경고는 대화 기록이 아니라 입력창 위에
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /다시 읽었습니다/ }))?.text).toContain('a.md (1번')
+  expect((await ui.find({ type: 'Text', text: /^\s+왜:/ }))?.text).toContain('컨텍스트')
   expect((await ui.find({ type: 'Text', text: /다시 보냄/ }))?.text).toContain('다시 읽기 1번')
   await ui.unmount()
 })
@@ -134,7 +135,9 @@ test('내용이 바뀌었거나 범위가 다르면 다시 읽기로 세지 않�
   await $.tool.call({ tool: 'Read', file_path: '/p/a.md', offset: 10, limit: 5 })
   await $.tool.call({ tool: 'Read', file_path: '/p/a.md', agentId: 'sub1' })
   await $.turn.complete(END)
-  expect(logs.filter(l => l.includes('다시 읽었습니다'))).toEqual([])
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /다시 읽었습니다/ })).toBe(undefined)
+  await ui.unmount()
 })
 
 test('줄이 비어 있을 때 먼저 그려진 자리도 요청이 끝나면 다시 그려진다', async ($, on) => {
@@ -161,5 +164,23 @@ test('줄이 비어 있을 때 먼저 그려진 자리도 요청이 끝나면 �
 
   const row = await ui.find({ type: 'Text', text: /token-guard/ })
   expect(row?.text).toContain('(환산)')
+  await ui.unmount()
+})
+
+test('새 말을 보내면 지난 경고를 지운다', async ($, on) => {
+  const logs: string[] = []
+  mockSession(on, logs)
+  on('tool.call', () => ({
+    result: { type: 'text', file: { filePath: '/p/a.md', content: '가', numLines: 1, startLine: 1, totalLines: 1 } },
+  }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  await $.tool.call({ tool: 'Read', file_path: '/p/a.md' })
+  await $.tool.call({ tool: 'Read', file_path: '/p/a.md' })
+  await $.turn.complete(END)
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /다시 읽었습니다/ })).not.toBe(undefined)
+  await $.prompt.submit({ text: '다음', wait: false, origin: { kind: 'composer' } })
+  expect(await ui.find({ type: 'Text', text: /다시 읽었습니다/ })).toBe(undefined)
+  expect(await ui.find({ type: 'Text', text: /token-guard/ })).not.toBe(undefined)
   await ui.unmount()
 })

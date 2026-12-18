@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, ModelUsage, PluginOptions, Register, TurnUsage } from 'claude-code'
 
-import type { TokenGuardLine } from '../types'
+import type { TokenGuardLine, TokenGuardWarn } from '../types'
 
 type $ = EngineInterface
 
@@ -296,6 +296,11 @@ let S: Session = newSession()
 /** 입력창 위 한 줄(요청당 토큰). 플러그인 상태 줄은 ⚠ 머리가 붙어 경고처럼 보여서 쓰지 않는다. */
 const lineAtom = atom({ plugin: 'token-guard', key: 'line' } as const, null as TokenGuardLine)
 
+/** 입력창 위 주황 경고 줄. 사용자가 다음 말을 보내면 비운다. 대화 기록의 흐린 줄은 색을 줄 수 없어서 쓰지 않는다. */
+const warnAtom = atom({ plugin: 'token-guard', key: 'warn' } as const, null as TokenGuardWarn)
+const WARN_MAX_LINES = 12
+let warnLines: string[] = []
+
 function errMsg(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
@@ -305,14 +310,21 @@ function logError($: $, where: string, err: unknown): void {
   $.ui.log(`token-guard 오류 (${where}): ${errMsg(err)} · 작업은 그대로 진행됩니다. 되풀이되면 플러그인을 갱신해 주세요.`)
 }
 
-/** 경고는 사용자 화면에만 남긴다(모델에 가지 않음). 같은 종류는 두 번째부터 첫 줄만. */
-function say($: $, kind: string, lines: readonly string[]): void {
-  if (S.detailed.has(kind)) {
-    $.ui.log(lines[0]!)
-    return
-  }
+/** 경고는 입력창 위에 주황으로 보인다(모델에 가지 않음). 같은 종류는 두 번째부터 첫 줄만. */
+async function say($: $, kind: string, lines: readonly string[]): Promise<void> {
+  const shown = S.detailed.has(kind) ? [lines[0]!] : lines.map((l, i) => (i === 0 ? l : `  ${l}`))
   S.detailed.add(kind)
-  $.ui.log(lines.join('\n'))
+  warnLines = [...warnLines, ...shown].slice(-WARN_MAX_LINES)
+  await update($, warnAtom, () => [...warnLines])
+  $.ui.invalidate('ui.render')
+}
+
+/** 사용자가 새 말을 보낼 때: 지난 경고를 지운다. */
+async function clearWarn($: $): Promise<void> {
+  if (warnLines.length === 0) return
+  warnLines = []
+  await update($, warnAtom, () => null)
+  $.ui.invalidate('ui.render')
 }
 
 async function statsKey($: $): Promise<string> {
@@ -378,6 +390,8 @@ async function onSessionStart($: $, e: StartInfo): Promise<void> {
   if (e.source === 'compact') return
   S = newSession()
   await update($, lineAtom, () => null)
+  warnLines = []
+  await update($, warnAtom, () => null)
   $.ui.invalidate('ui.render')
   S.isFresh = e.source === 'startup' || e.source === 'clear'
   const away = e.seconds_since_last_response
@@ -389,7 +403,7 @@ async function onSessionStart($: $, e: StartInfo): Promise<void> {
       const days = Math.floor(hours / 24)
       const when = days > 0 ? `${days}일 ${Math.round(hours - days * 24)}시간` : `${Math.round(hours)}시간`
       const usd = e.estimated_cache_write_usd !== undefined ? `(약 $${e.estimated_cache_write_usd.toFixed(2)}, 추정)` : ''
-      say($, 'old', [
+      await say($, 'old', [
         `⚠ 오래된 세션을 이어 씁니다: 마지막 응답 뒤 ${when}, 컨텍스트 ${fmt(S.lastCtx)}.`,
         `왜: 그사이 바뀐 파일과 결정을 Claude는 옛것으로 알고 있습니다. 첫 요청은 캐시가 지나서 ${fmt(S.lastCtx)}를 처음부터 다시 저장합니다${usd}.`,
         '할 일: 이어서 할 일이 아니면 새 세션으로 시작하세요. 이어서 한다면 바뀐 파일을 다시 읽게 하세요.',
@@ -414,9 +428,9 @@ async function onTurnComplete($: $, e: TurnEnd): Promise<void> {
     if (e.reason === 'answer') S.noUsage += 1
     if (S.noUsage >= 2 && !S.formatWarned) {
       S.formatWarned = true
-      $.ui.log(
+      await say($, 'format', [
         '⚠ token-guard: 이번 요청의 사용량을 읽지 못했습니다. Claude Code 업데이트로 형식이 바뀌었을 수 있습니다. 숫자가 빠진 것이지 0이 아닙니다. 플러그인을 갱신해 주세요.',
-      )
+      ])
     }
     return
   }
@@ -452,7 +466,7 @@ async function onTurnComplete($: $, e: TurnEnd): Promise<void> {
 
   if (ratio !== undefined && ratio >= cfg.requestWarnRatio && total >= cfg.requestFloor) {
     const subText = sub.count > 0 ? `, 서브에이전트 ${sub.count}개가 ${fmt(sub.cost)}` : ''
-    say($, 'spike', [
+    await say($, 'spike', [
       `⚠ 이번 요청이 이 프로젝트 보통의 ${ratio.toFixed(1)}배입니다 (${fmt(total)}, 보통 ${fmt(med!)}).`,
       `왜: 요청 하나의 비용은 대략 '호출 수 × 컨텍스트 크기'입니다. 이번은 호출 ${S.cur.steps}번 × 평균 ${fmt(avgCtx)}${subText}. 나눠 보면 ${split.replace(/^\s*└ /, '')}.`,
       `할 일: ${adviceFor(S.cur.steps, avgCtx, total > 0 ? sub.cost / total : 0)}`,
@@ -460,7 +474,7 @@ async function onTurnComplete($: $, e: TurnEnd): Promise<void> {
   }
 
   if (cfg.rereadWarn && reread.count > 0) {
-    say($, 'reread', [
+    await say($, 'reread', [
       `⚠ 바뀌지 않은 파일을 다시 읽었습니다: ${reread.files.join(', ')} (${reread.count}번, ${fmt(reread.chars)}자).`,
       '왜: 앞에서 읽은 내용이 컨텍스트에 그대로 있는데 같은 내용이 한 번 더 실렸습니다. 이 요청의 남은 호출과 이후 모든 요청에 그만큼 더 보냅니다.',
       "할 일: 앞에서 읽은 내용을 쓰라고 하거나, 규칙 문서에 '바뀌지 않은 파일은 다시 읽지 않는다'를 적어 두세요. 압축한 뒤 다시 읽는 것은 세지 않습니다.",
@@ -478,7 +492,7 @@ async function onTurnComplete($: $, e: TurnEnd): Promise<void> {
     S.longWarnedAt = S.lastCtx
     const first = S.firstStepCtx
     const times = first !== undefined && first > 0 ? ` 지금 호출 한 번이 이 세션 첫 호출의 ${(S.lastCtx / first).toFixed(1)}배입니다.` : ''
-    say($, 'long', [
+    await say($, 'long', [
       `⚠ 긴 세션: 컨텍스트 ${fmt(S.lastCtx)}${S.compactions > 0 ? `, 압축 ${S.compactions}번` : ''}.`,
       `왜: 요청마다 대화 전체를 다시 보냅니다.${times} 압축하면 세부가 빠져 문서를 다시 읽게 됩니다.`,
       '할 일: 이 작업이 끝났으면 남길 것을 적고 /clear 하거나 새 세션으로 시작하세요.',
@@ -505,7 +519,7 @@ async function firstTurnChecks($: $, stats: ProjectStats): Promise<void> {
           ? `환경 변수 CLAUDE_CODE_AUTO_COMPACT_WINDOW 를 ${target}으로 바꾸거나 지우세요.`
           : `/autocompact ${fmt(target)} 를 입력하면 이 모델에 저장됩니다.`
       if (!bd.isAutoCompactEnabled) {
-        say($, 'autocompact', [
+        await say($, 'autocompact', [
           `⚠ 자동 압축이 꺼져 있습니다 (모델 창 ${fmt(window)}, 기준 ${fmt(target)}).`,
           '왜: 압축 없이 컨텍스트가 창 끝까지 커지면 호출 한 번이 그만큼 비싸집니다.',
           `할 일: ${fix}`,
@@ -515,7 +529,7 @@ async function firstTurnChecks($: $, stats: ProjectStats): Promise<void> {
           bd.rawMaxTokens > target
             ? '왜: 창이 크면 압축 전까지 컨텍스트가 커져서, 호출 한 번이 그만큼 비싸집니다.'
             : '왜: 창이 작으면 압축이 잦아 세부가 빠지고, 문서를 다시 읽느라 또 씁니다.'
-        say($, 'autocompact', [
+        await say($, 'autocompact', [
           `⚠ 자동 압축 창이 ${fmt(bd.rawMaxTokens)}입니다 (기준 ${fmt(target)}, 정한 곳: ${bd.autocompactSource}).`,
           why,
           `할 일: ${fix}`,
@@ -526,11 +540,11 @@ async function firstTurnChecks($: $, stats: ProjectStats): Promise<void> {
     // 금지 MCP (목록이 있을 때만)
     if (cfg.banned.length > 0) {
       const servers = new Map<string, number>()
-      for (const t of bd.mcpTools) servers.set(t.serverName, (servers.get(t.serverName) ?? 0) + t.tokens)
+      for (const t of bd.mcpTools) servers.set(t.serverName, (servers.get(t.serverName) ?? 0) + (t.isLoaded ? t.tokens : 0)) // 필요할 때 불러오는 도구는 이름만 실린다
       for (const s of S.seenServers) if (!servers.has(s)) servers.set(s, 0)
       const hits = [...servers].filter(([s]) => isBanned(s, cfg.banned, cfg.allowed) && !S.blockedServers.has(s))
       if (hits.length > 0) {
-        say($, 'mcp', [
+        await say($, 'mcp', [
           `⚠ 금지 MCP가 켜져 있습니다: ${hits.map(([s, t]) => (t > 0 ? `${s}(${fmt(t)})` : s)).join(', ')}.`,
           '왜: 켜진 MCP의 도구 설명은, 필요할 때 읽는 방식이어도 이름 목록이 요청마다 실립니다.',
           '할 일: /mcp 에서 끄세요. 설정의 금지 MCP 처리를 block 으로 바꾸면 다음 세션부터 연결을 막습니다. 일에 꼭 쓰는 MCP면(예: 디자이너의 Higgsfield) 설정의 허용 MCP에 이름을 넣으세요.',
@@ -549,7 +563,7 @@ async function firstTurnChecks($: $, stats: ProjectStats): Promise<void> {
           .slice(0, 3)
           .map(c => `${c.name} ${fmt(c.tokens)}`)
           .join(', ')
-        say($, 'base', [
+        await say($, 'base', [
           `⚠ 시작 비용이 늘었습니다: 매번 실리는 양 ${fmt(base)} (이 프로젝트 보통 ${fmt(medBase)}, +${Math.round((base / medBase - 1) * 100)}%).`,
           `왜: 시스템 프롬프트 · CLAUDE.md · 메모리 · 스킬 목록 · MCP 도구는 요청마다 다시 실립니다. 큰 것: ${top}.`,
           '할 일: 커진 문서를 줄이거나, 안 쓰는 플러그인 · MCP를 끄세요.',
@@ -568,7 +582,7 @@ async function firstTurnChecks($: $, stats: ProjectStats): Promise<void> {
       stats.mem[f.path] = f.tokens
     }
     if (grown.length > 0) {
-      say($, 'memory', [
+      await say($, 'memory', [
         `⚠ 매번 실리는 문서가 커졌습니다: ${grown.join(', ')}.`,
         '왜: 이 파일은 세션마다 통째로 실려 모든 요청에 비용이 붙습니다.',
         '할 일: 끝난 일과 겹치는 줄을 지우고, 자세한 내용은 필요할 때 읽는 문서로 옮기세요.',
@@ -580,7 +594,7 @@ async function firstTurnChecks($: $, stats: ProjectStats): Promise<void> {
   if (cfg.watchDocs.length > 0) {
     const over = await overCap($, await expandWatch($))
     if (over.length > 0) {
-      say($, 'docs', [
+      await say($, 'docs', [
         `⚠ 감시 문서가 상한을 넘었습니다: ${over.join(' / ')}.`,
         '왜: 시작할 때 읽는 문서가 커지면 모든 세션의 시작 비용이 같이 늘어납니다.',
         '할 일: 끝난 항목을 지우고, 자세한 값과 경과는 다른 기록으로 옮기세요.',
@@ -611,13 +625,11 @@ async function idleDrop($: $, e: Submit): Promise<string | undefined> {
       ? '할 일: 새 작업이면 남길 것을 적고 /clear 하세요. 이어서 할 일이면 Tab으로 방금 말을 다시 넣어 보내세요(10분 동안은 다시 막지 않습니다).'
       : '할 일: 새 작업이면 남길 것을 적고 /clear 하세요.',
   ]
-  if (!cfg.idleBlock) {
-    say($, 'idle', lines)
-    return undefined
-  }
+  await say($, 'idle', lines)
+  if (!cfg.idleBlock) return undefined
   S.idleBlockedAt = now
   offerAgain($, e.text)
-  return lines.join('\n')
+  return `${lines[0]} 자세한 내용은 입력창 위에 있습니다.`
 }
 
 /** 막은 말을 입력창 제안으로 돌려준다(Tab · 오른쪽 화살표로 받기). */
@@ -658,7 +670,7 @@ async function commitCheck($: $, command: string): Promise<void> {
   const docs = (await expandWatch($)).filter(d => paths.some(p => samePath(d.abs, p)))
   const over = await overCap($, docs)
   if (over.length > 0) {
-    say($, 'commit', [
+    await say($, 'commit', [
       `⚠ 커밋하는 감시 문서가 상한을 넘었습니다: ${over.join(' / ')}.`,
       '왜: 이 문서는 세션을 시작할 때마다 읽혀서, 커질수록 모든 세션이 비싸집니다.',
       '할 일: 끝난 항목을 지우고 다시 커밋하세요. 이번 커밋은 막지 않았습니다.',
@@ -690,24 +702,25 @@ export const register: Register = (on, options) => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
-  // 요청당 토큰을 입력창 위 흐린 한 줄로
+  // 입력창 위: 주황 경고 줄들, 그 아래 흐린 요청당 토큰 두 줄
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    const line = await read($, lineAtom)
-    if (!cfg.showStatus || e.props.hasSurvey || line === null) return next(e)
+    const line = cfg.showStatus ? await read($, lineAtom) : null
+    const warn = (await read($, warnAtom)) ?? []
+    if (e.props.hasSurvey || (line === null && warn.length === 0)) return next(e)
     const { Box, Text } = $.ui.resolve(e)
-    const [head, ...rest] = line.split('\n')
-    if (rest.length === 0) {
-      // 0.1.x 가 남긴 한 줄 값
-      return (
-        <Box>
-          <Text dimColor>{head}</Text>
-        </Box>
-      )
-    }
+    const rows = line === null ? [] : line.split('\n')
     return (
       <Box flexDirection="column">
-        <Text dimColor>{head}</Text>
-        <Text dimColor>{rest.join(' ')}</Text>
+        {warn.map((t, i) => (
+          <Text key={`w${i}`} color="claude">
+            {t}
+          </Text>
+        ))}
+        {rows.map((t, i) => (
+          <Text key={`l${i}`} dimColor>
+            {t}
+          </Text>
+        ))}
       </Box>
     )
   })
@@ -757,6 +770,7 @@ export const register: Register = (on, options) => {
 
   // 쉬었다 돌아옴: 캐시가 지난 큰 세션의 첫 요청을 한 번 멈춘다. 검사가 실패하면 그대로 보낸다.
   on('prompt.submit', async ($, e, next) => {
+    if (e.origin.kind === 'composer' && e.isMeta !== true) await clearWarn($)
     const drop = await idleDrop($, e)
     return drop === undefined ? next(e) : { drop }
   }).catch(($, e, next) => next(e))
