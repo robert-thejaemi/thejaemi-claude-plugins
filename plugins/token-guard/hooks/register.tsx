@@ -1,4 +1,7 @@
+import { atom, read, update } from 'claude-code'
 import type { EngineInterface, ModelUsage, PluginOptions, Register, TurnUsage } from 'claude-code'
+
+import type { TokenGuardLine } from '../types'
 
 type $ = EngineInterface
 
@@ -237,6 +240,9 @@ function newSession(): Session {
 
 let S: Session = newSession()
 
+/** 입력창 위 한 줄(요청당 토큰). 플러그인 상태 줄은 ⚠ 머리가 붙어 경고처럼 보여서 쓰지 않는다. */
+const lineAtom = atom({ plugin: 'token-guard', key: 'line' } as const, null as TokenGuardLine)
+
 function errMsg(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
@@ -318,7 +324,7 @@ type StartInfo = {
 async function onSessionStart($: $, e: StartInfo): Promise<void> {
   if (e.source === 'compact') return
   S = newSession()
-  $.ui.status(undefined)
+  await update($, lineAtom, () => null)
   S.isFresh = e.source === 'startup' || e.source === 'clear'
   const away = e.seconds_since_last_response
   if ((e.source === 'resume' || e.source === 'fork') && away !== undefined) {
@@ -361,6 +367,7 @@ async function onTurnComplete($: $, e: TurnEnd): Promise<void> {
     return
   }
   S.noUsage = 0
+  $.ui.status(undefined) // 0.1.0 이 남긴 상태 줄을 지운다
 
   const stats = await loadStats($)
   const sub = S.sub
@@ -372,11 +379,14 @@ async function onTurnComplete($: $, e: TurnEnd): Promise<void> {
   const ratio = med !== undefined && med > 0 ? total / med : undefined
 
   if (cfg.showStatus) {
-    const head = ratio !== undefined ? `이번 요청 ${fmt(total)} (보통 ${fmt(med!)}의 ${ratio.toFixed(1)}배)` : `이번 요청 ${fmt(total)}`
+    const head =
+      ratio !== undefined
+        ? `이번 요청 ${fmt(total)}(환산, 보통 ${fmt(med!)}의 ${ratio.toFixed(1)}배)`
+        : `이번 요청 ${fmt(total)}(환산)`
     const parts = [head, `호출 ${S.cur.steps}번 × 평균 ${fmt(avgCtx)}`]
     if (sub.count > 0) parts.push(`서브에이전트 ${sub.count}개 ${fmt(sub.cost)}`)
     parts.push(`컨텍스트 ${fmt(S.lastCtx)}`)
-    $.ui.status(`토큰 · ${parts.join(' · ')}`)
+    await update($, lineAtom, () => `token-guard · ${parts.join(' · ')}`)
   }
 
   if (ratio !== undefined && ratio >= cfg.requestWarnRatio && total >= cfg.requestFloor) {
@@ -598,6 +608,18 @@ export const register: Register = (on, options) => {
     }
     return next(e)
   }).catch(($, e, next) => next(e))
+
+  // 요청당 토큰을 입력창 위 흐린 한 줄로
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const line = await read($, lineAtom)
+    if (!cfg.showStatus || e.props.hasSurvey || line === null) return next(e)
+    const { Box, Text } = $.ui.resolve(e)
+    return (
+      <Box>
+        <Text dimColor>{line}</Text>
+      </Box>
+    )
+  })
 
   // 요청 하나의 시작: 호출 수와 컨텍스트 합을 새로 센다
   on('turn.start', ($, e, next) => {

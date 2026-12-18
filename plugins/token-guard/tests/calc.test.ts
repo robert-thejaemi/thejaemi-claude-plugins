@@ -11,7 +11,7 @@ import {
   readCfg,
   samePath,
   weighted,
-} from '../hooks/register.ts'
+} from '../hooks/register.tsx'
 
 test('환산 비용: 캐시 읽기는 0.1, 1시간 캐시 쓰기는 2, 출력은 5', () => {
   const cost = weighted({

@@ -1,8 +1,9 @@
 {
   "name": "token-guard",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": { "name": "robert-thejaemi" },
   "repository": "https://github.com/robert-thejaemi/thejaemi-claude-plugins",
+  "types": "./types/index.d.ts",
   "description": "토큰이 새는 곳을 재서 사용자에게만 알린다: 요청당 토큰, 긴 · 쉬었다 돌아온 · 오래된 세션, 시작 비용과 문서 크기, 자동 압축 기준, 금지 MCP",
   "userConfig": {
     "bannedMcp": {
@@ -87,7 +88,7 @@
     "showStatus": {
       "type": "boolean",
       "title": "요청마다 상태 줄 표시",
-      "description": "입력창 아래에 이번 요청의 토큰을 한 줄로 보여 준다.",
+      "description": "입력창 위에 이번 요청의 토큰을 흐린 한 줄로 보여 준다.",
       "default": true
     }
   }
