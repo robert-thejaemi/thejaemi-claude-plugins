@@ -46,11 +46,11 @@ Claude Code 안에서 바로 도는 함수 훅(모드)이라 Node나 Python이 �
 
 ## 설정
 
-Claude Code 입력창에서 `/plugin configure token-guard@thejaemi-claude-plugins` 로 바꾼다. 셸에서 설치할 때는 `--config 키=값` 으로 줄 수 있다. 바꾸지 않은 항목은 아래 기본값을 쓴다.
+Claude Code 입력창에서 `/plugin configure token-guard@thejaemi-claude-plugins` 로 바꾼다. 셸에서 설치할 때는 `--config 키=값` 으로 줄 수 있다. 바꾸지 않은 항목은 아래 기본값을 쓴다. 설치 화면에서 고르는 칸(warn · block, 켬 · 끔)은 기본값이 골라진 채로 뜨고, 글자 · 숫자 칸은 비어서 뜬다. 빈 칸은 기본값을 쓰므로 그대로 Save 해도 되고, 바꾼 값을 지우면 기본값으로 돌아간다. 기본값은 칸 제목의 '비우면' 뒤에 적혀 있다. 숫자 칸은 비울 수 있게 글자 칸으로 받고 키 이름이 `<이름>Text` 다(0.2.7부터). 그 전 버전에서 숫자 칸에 넣은 값은 읽지 않으니, 기본값과 다르게 두었다면 다시 넣는다.
 
 | 항목 | 기본값 | 뜻 |
 |---|---|---|
-| 금지 MCP | `higgsfield, google, gmail, playwright, unity, notion, slack` | 쉼표로 구분한 MCP 이름. 이름 일부만 맞아도 걸린다. 팀 기본값은 Higgsfield · Google 커넥터(Drive · Calendar) · Gmail, 그리고 셸 CLI로 대신하는 Playwright · Unity · Notion · Slack. 비우면 검사하지 않는다 |
+| 금지 MCP | `higgsfield, google, gmail, playwright, unity, notion, slack` | 쉼표로 구분한 MCP 이름. 이름 일부만 맞아도 걸린다. 팀 기본값은 Higgsfield · Google 커넥터(Drive · Calendar) · Gmail, 그리고 셸 CLI로 대신하는 Playwright · Unity · Notion · Slack. 비우면 이 기본값을 쓰고, 검사를 끄려면 `-` 를 넣는다 |
 | 허용 MCP | 비움 | 금지 목록에 걸려도 쓰는 MCP. 금지 목록보다 앞선다. 디자이너는 `higgsfield` 를 넣는다. 금지 목록을 고치지 않고 여기에 넣어야 팀 목록이 늘어날 때 함께 받는다 |
 | 금지 MCP 처리 | warn | warn 경고만, block 다음 세션부터 연결을 막음 |
 | 자동 압축 기준(토큰) | 400000 | 모델 창이 이보다 클 때만 본다. 20만 창 모델은 검사하지 않는다 |

@@ -47,9 +47,16 @@ export type Cfg = {
   habitDocs: boolean
 }
 
+/**
+ * 숫자 설정: 설정 화면에서 비울 수 있게 글자 칸으로 받는다(숫자 칸은 비우면 저장되지 않고 이전 값이 남는다).
+ * 비었거나 숫자가 아니면 기본값. 키는 `<이름>Text` 로 바꿨다: 예전 키에 숫자로 저장된 값이 글자 칸과 맞지 않으면 모듈이 아예 로드되지 않아서다.
+ */
 function num(o: PluginOptions, k: string, d: number): number {
   const v = o[k]
-  return typeof v === 'number' && Number.isFinite(v) ? v : d
+  if (typeof v === 'number') return Number.isFinite(v) ? v : d
+  if (typeof v !== 'string' || v.trim() === '') return d
+  const n = Number(v.trim().replace(/[,_]/g, ''))
+  return Number.isFinite(n) ? n : d
 }
 function bool(o: PluginOptions, k: string, d: boolean): boolean {
   const v = o[k]
@@ -78,26 +85,36 @@ export function insteadFor(server: string): string | undefined {
   return undefined
 }
 
+/** 금지 MCP 검사를 끄는 값. 빈 칸은 저장되지 않아 기본값으로 돌아가므로 끄는 값을 따로 둔다. */
+const BANNED_OFF = new Set(['-', '없음', 'none'])
+
+/** 금지 MCP 설정값: 비우면 팀 기본값, 끄는 값이면 빈 목록. */
+function bannedList(o: PluginOptions): string[] {
+  const raw = text(o, 'bannedMcp').trim()
+  if (BANNED_OFF.has(raw.toLowerCase())) return []
+  return splitList(raw === '' ? DEFAULT_BANNED_MCP : raw).map(norm).filter(s => s.length > 0)
+}
+
 export function readCfg(o: PluginOptions): Cfg {
   return {
-    banned: splitList(text(o, 'bannedMcp', DEFAULT_BANNED_MCP)).map(norm).filter(s => s.length > 0),
+    banned: bannedList(o),
     allowed: splitList(text(o, 'allowMcp')).map(norm).filter(s => s.length > 0),
     mcpBlock: text(o, 'mcpAction') === 'block',
-    autoCompactTarget: num(o, 'autoCompactTarget', 400_000),
-    longSessionTokens: num(o, 'longSessionTokens', 300_000),
-    requestWarnRatio: num(o, 'requestWarnRatio', 3),
-    requestFloor: num(o, 'requestFloor', 20_000),
+    autoCompactTarget: num(o, 'autoCompactTargetText', 400_000),
+    longSessionTokens: num(o, 'longSessionTokensText', 300_000),
+    requestWarnRatio: num(o, 'requestWarnRatioText', 3),
+    requestFloor: num(o, 'requestFloorText', 20_000),
     idleBlock: bool(o, 'idleBlock', true),
-    idleMinTokens: num(o, 'idleMinTokens', 100_000),
-    oldSessionHours: num(o, 'oldSessionHours', 24),
-    startGrowthPct: num(o, 'startGrowthPct', 20),
+    idleMinTokens: num(o, 'idleMinTokensText', 100_000),
+    oldSessionHours: num(o, 'oldSessionHoursText', 24),
+    startGrowthPct: num(o, 'startGrowthPctText', 20),
     watchDocs: splitList(text(o, 'watchDocs')),
-    docCapChars: num(o, 'docCapChars', 5_000),
-    docLineCapChars: num(o, 'docLineCapChars', 300),
+    docCapChars: num(o, 'docCapCharsText', 5_000),
+    docLineCapChars: num(o, 'docLineCapCharsText', 300),
     showStatus: bool(o, 'showStatus', true),
     rereadWarn: bool(o, 'rereadWarn', true),
     detail: bool(o, 'detail', false),
-    bigReadChars: num(o, 'bigReadChars', 50_000),
+    bigReadChars: num(o, 'bigReadCharsText', 50_000),
     habitDocs: bool(o, 'habitDocs', true),
   }
 }
