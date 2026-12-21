@@ -60,13 +60,14 @@ function text(o: PluginOptions, k: string, d = ''): string {
   return typeof v === 'string' ? v : Array.isArray(v) ? v.join(',') : d
 }
 
-/** 팀 기본 금지 MCP(plugin.json 기본값과 같게): Higgsfield, Google 커넥터(Drive · Calendar), Gmail, 그리고 셸 CLI로 대신하는 Playwright · Unity · Slack. */
-export const DEFAULT_BANNED_MCP = 'higgsfield, google, gmail, playwright, unity, slack'
+/** 팀 기본 금지 MCP(plugin.json 기본값과 같게): Higgsfield, Google 커넥터(Drive · Calendar), Gmail, 그리고 셸 CLI로 대신하는 Playwright · Unity · Notion · Slack. */
+export const DEFAULT_BANNED_MCP = 'higgsfield, google, gmail, playwright, unity, notion, slack'
 
 /** 금지 MCP 대신 쓸 것. 키는 서버 이름 일부(norm 한 값). */
 export const MCP_INSTEAD: Readonly<Record<string, string>> = {
   playwright: 'playwright-cli(npm i -g @playwright/cli, 로그인된 Chrome은 attach --extension)',
   unity: 'Unity CLI(unity 명령)',
+  notion: '로그인된 Chrome에서 playwright-cli',
   slack: '로그인된 Chrome에서 playwright-cli',
 }
 

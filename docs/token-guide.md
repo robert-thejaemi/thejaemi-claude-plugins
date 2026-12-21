@@ -23,7 +23,7 @@ Claude가 도구를 한 번 쓸 때마다 대화 전체(시스템 프롬프트 �
 
 - 지우기: `claude mcp remove <이름> -s user`. 프로젝트에만 넣은 것은 그 폴더에서 `-s local`.
 - claude.ai 커넥터(Slack, Google Drive 등)는 설정 파일에 없다. `/mcp` 에서 골라 끈다.
-- token-guard는 Playwright · Unity · Slack MCP가 켜져 있으면 대신 쓸 것을 함께 알려 준다.
+- token-guard는 Playwright · Unity · Notion · Slack MCP가 켜져 있으면 대신 쓸 것을 함께 알려 준다.
 - CLI로 아껴지는 것은 결과를 골라 읽을 때뿐이다. 스냅샷은 파일로 두고 `playwright-cli find` · `snapshot --depth=N` 으로 필요한 부분만 읽는다. 통째로 출력해 읽으면 MCP와 같다.
 
 ### 언제 얼마나 줄어드나

@@ -146,7 +146,7 @@ test('설정 기본값', () => {
   const cfg = readCfg({})
   expect(cfg.autoCompactTarget).toBe(400_000)
   expect(cfg.longSessionTokens).toBe(300_000)
-  expect(cfg.banned).toEqual(['higgsfield', 'google', 'gmail', 'playwright', 'unity', 'slack'])
+  expect(cfg.banned).toEqual(['higgsfield', 'google', 'gmail', 'playwright', 'unity', 'notion', 'slack'])
   expect(cfg.allowed).toEqual([])
   expect(readCfg({ bannedMcp: '' }).banned).toEqual([])
   expect(cfg.mcpBlock).toBe(false)
@@ -158,10 +158,9 @@ test('설정 기본값', () => {
 
 test('금지 MCP: 팀 기본값은 Higgsfield · Google 커넥터 · CLI로 대신하는 것, 허용 목록이 앞선다', () => {
   const cfg = readCfg({})
-  for (const server of ['claude.ai Higgsfield', 'claude.ai Google Drive', 'claude.ai Google Calendar', 'claude.ai Gmail', 'playwright', 'playwright-default', 'unity', 'unity-mcp', 'unity-editor-mcp', 'claude.ai Slack']) {
+  for (const server of ['claude.ai Higgsfield', 'claude.ai Google Drive', 'claude.ai Google Calendar', 'claude.ai Gmail', 'playwright', 'playwright-default', 'unity', 'unity-mcp', 'unity-editor-mcp', 'claude.ai Notion', 'notion', 'claude.ai Slack']) {
     expect(isBanned(server, cfg.banned, cfg.allowed)).toBe(true)
   }
-  expect(isBanned('claude.ai Notion', cfg.banned, cfg.allowed)).toBe(false)
   expect(isBanned('figma', cfg.banned, cfg.allowed)).toBe(false)
   const designer = readCfg({ allowMcp: 'higgsfield' })
   expect(isBanned('claude.ai Higgsfield', designer.banned, designer.allowed)).toBe(false)
@@ -172,6 +171,7 @@ test('금지 MCP: 대신 쓸 것을 알려 준다', () => {
   expect(insteadFor('playwright')).toContain('playwright-cli')
   expect(insteadFor('my-playwright')).toContain('playwright-cli')
   expect(insteadFor('unity-mcp')).toContain('Unity CLI')
+  expect(insteadFor('claude.ai Notion')).toContain('playwright-cli')
   expect(insteadFor('claude.ai Slack')).toContain('Chrome')
   expect(insteadFor('claude.ai Gmail')).toBeUndefined()
 })
