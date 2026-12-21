@@ -1,6 +1,6 @@
 {
   "name": "token-guard",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "author": { "name": "robert-thejaemi" },
   "repository": "https://github.com/robert-thejaemi/thejaemi-claude-plugins",
   "types": "./types/index.d.ts",
@@ -9,8 +9,8 @@
     "bannedMcp": {
       "type": "string",
       "title": "금지 MCP",
-      "description": "쉼표로 구분한 MCP 이름. 이름 일부만 맞아도 걸린다. 팀 기본값은 Higgsfield · Google 커넥터(Drive · Calendar) · Gmail. 비우면 검사하지 않는다.",
-      "default": "higgsfield, google, gmail"
+      "description": "쉼표로 구분한 MCP 이름. 이름 일부만 맞아도 걸린다. 팀 기본값은 Higgsfield · Google 커넥터(Drive · Calendar) · Gmail, 그리고 셸 CLI로 대신하는 Playwright · Unity · Slack. 비우면 검사하지 않는다.",
+      "default": "higgsfield, google, gmail, playwright, unity, slack"
     },
     "allowMcp": {
       "type": "string",

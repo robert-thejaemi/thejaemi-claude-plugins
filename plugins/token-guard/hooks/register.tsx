@@ -60,8 +60,22 @@ function text(o: PluginOptions, k: string, d = ''): string {
   return typeof v === 'string' ? v : Array.isArray(v) ? v.join(',') : d
 }
 
-/** 팀 기본 금지 MCP(plugin.json 기본값과 같게): Higgsfield, Google 커넥터(Drive · Calendar), Gmail. */
-export const DEFAULT_BANNED_MCP = 'higgsfield, google, gmail'
+/** 팀 기본 금지 MCP(plugin.json 기본값과 같게): Higgsfield, Google 커넥터(Drive · Calendar), Gmail, 그리고 셸 CLI로 대신하는 Playwright · Unity · Slack. */
+export const DEFAULT_BANNED_MCP = 'higgsfield, google, gmail, playwright, unity, slack'
+
+/** 금지 MCP 대신 쓸 것. 키는 서버 이름 일부(norm 한 값). */
+export const MCP_INSTEAD: Readonly<Record<string, string>> = {
+  playwright: 'playwright-cli(npm i -g @playwright/cli, 로그인된 Chrome은 attach --extension)',
+  unity: 'Unity CLI(unity 명령)',
+  slack: '로그인된 Chrome에서 playwright-cli',
+}
+
+/** 서버 이름에 맞는 대신 쓸 것. 없으면 undefined. */
+export function insteadFor(server: string): string | undefined {
+  const n = norm(server)
+  for (const [k, v] of Object.entries(MCP_INSTEAD)) if (n.includes(k)) return v
+  return undefined
+}
 
 export function readCfg(o: PluginOptions): Cfg {
   return {
@@ -731,12 +745,13 @@ async function firstTurnChecks($: $, stats: ProjectStats, usage: SessionUsage): 
       for (const s of S.seenServers) if (!servers.has(s)) servers.set(s, 0)
       const hits = [...servers].filter(([s]) => isBanned(s, cfg.banned, cfg.allowed) && !S.blockedServers.has(s))
       if (hits.length > 0) {
+        const instead = [...new Set(hits.map(([s]) => insteadFor(s)).filter((x): x is string => x !== undefined))].join(', ')
         await say($, 'mcp', {
-          simple: `⚠ 팀에서 쓰지 않기로 한 MCP가 켜져 있습니다: ${hits.map(([s]) => s).join(', ')}. /mcp 에서 끄세요. 일에 꼭 쓰는 것이면 설정의 허용 MCP에 넣으세요.`,
+          simple: `⚠ 팀에서 쓰지 않기로 한 MCP가 켜져 있습니다: ${hits.map(([s]) => s).join(', ')}. /mcp 에서 끄세요.${instead ? ` 대신 ${instead} 를 쓰세요.` : ''} 일에 꼭 쓰는 것이면 설정의 허용 MCP에 넣으세요.`,
           detail: [
             `⚠ 금지 MCP가 켜져 있습니다: ${hits.map(([s, t]) => (t > 0 ? `${s}(${fmt(t)})` : s)).join(', ')}.`,
             '왜: 켜진 MCP의 도구 설명은, 필요할 때 읽는 방식이어도 이름 목록이 요청마다 실립니다.',
-            '할 일: /mcp 에서 끄세요. 설정의 금지 MCP 처리를 block 으로 바꾸면 다음 세션부터 연결을 막습니다. 일에 꼭 쓰는 MCP면(예: 디자이너의 Higgsfield) 설정의 허용 MCP에 이름을 넣으세요.',
+            (instead ? `할 일: /mcp 에서 끄고 ${instead} 를 쓰세요. ` : '할 일: /mcp 에서 끄세요. ') + '설정의 금지 MCP 처리를 block 으로 바꾸면 다음 세션부터 연결을 막습니다. 일에 꼭 쓰는 MCP면(예: 디자이너의 Higgsfield) 설정의 허용 MCP에 이름을 넣으세요.',
           ],
         })
       }
